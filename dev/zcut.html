@@ -4185,6 +4185,36 @@ function compGain(c, outer) {
   const fn = t => { const lt = (t - c.in) / c.speed; return valueAt(c, "vol", lt) / 100 * (outer ? outer.fn(c.start + lt) : 1); };
   return { fn, keys: keys || !!(outer && outer.keys) };
 }
+// ---------- sound that follows Time Remap (ramps, reverse, freeze) ----------
+const bentTime = c => c.remap || c.freeze !== undefined;
+const warpCache = new Map();
+// a new piece of sound for layer time from..from+len, reading the source wherever Time Remap points at each moment
+function warpAudio(ac, buf, c, from, len) {
+  const rate = buf.sampleRate, n = Math.max(1, Math.ceil(len * rate)), out = ac.createBuffer(buf.numberOfChannels, n, rate);
+  const step = Math.max(1, Math.round(rate * 0.004)), marks = Math.ceil(n / step) + 1, pos = new Float64Array(marks), amp = new Float32Array(marks);
+  for (let i = 0; i < marks; i++) pos[i] = srcTime(c, from + i * step / rate) * rate;
+  for (let i = 0; i < marks; i++) { const j = Math.min(i, marks - 2), speed = Math.abs(pos[j + 1] - pos[j]) / step; amp[i] = Math.min(1, speed / 0.08); }   // a frozen frame is silent
+  for (let ch = 0; ch < buf.numberOfChannels; ch++) {
+    const a = buf.getChannelData(ch), o = out.getChannelData(ch), top = a.length - 1;
+    for (let s0 = 0, i = 0; s0 < n; s0 += step, i++) {
+      const p0 = pos[i], dp = (pos[i + 1] - p0) / step, g0 = amp[i], dg = (amp[i + 1] - g0) / step, end = Math.min(step, n - s0);
+      for (let k = 0; k < end; k++) { let p = p0 + dp * k; p = p < 0 ? 0 : p > top ? top : p; const x = p | 0, f = p - x; o[s0 + k] = (a[x] + (a[x < top ? x + 1 : x] - a[x]) * f) * (g0 + dg * k); }
+    }
+  }
+  return out;
+}
+const audioIdsIn = (id, out = [], depth = 0) => { const k = project.comps[id]; if (k && depth < 8) for (const c of k.layers) { out.push(c.id); if (c.type === "comp") audioIdsIn(c.comp, out, depth + 1); } return out; };
+// the warped sound of one remapped layer (footage, or a whole compiled comp)
+async function bentSound(ac, c, from, len) {
+  const key = JSON.stringify([c.id, c.type, c.media, c.comp, c.in, c.speed, c.freeze, c.remap, c.props.remap, from.toFixed(4), len.toFixed(4), c.type === "comp" ? liveSig() : ""]);
+  if (warpCache.has(key)) return warpCache.get(key);
+  let source = null;
+  if (c.type === "comp") source = await mixAudio(c.comp, 0, compDur(c.comp));
+  else { const m = media[c.media]; if (m) { m.id = c.media; source = await decodeAudio(m, ac); } }
+  const made = source ? warpAudio(ac, source, c, from, len) : null;
+  warpCache.set(key, made); while (warpCache.size > 16) warpCache.delete(warpCache.keys().next().value);
+  return made;
+}
 // ---------- live audio ----------
 // Preview sound uses the same scheduled Web Audio mix as the export: every layer's audio is decoded once and started at an
 // exact time on one clock, so layers stay in sync with each other and with the picture (media elements drift and stutter).
@@ -4199,7 +4229,7 @@ function liveContext() {
 }
 let liveLastSig = "", liveLastT = null;
 // everything that changes what you hear; redrawing for any other reason must not restart the sound
-const liveSig = () => cur + JSON.stringify([waRange(), Object.values(project.comps).map(k => k.layers.map(c => [c.id, c.type, c.media, c.comp, c.start, c.dur, c.in, c.speed, c.remap, c.freeze, c.sw.audio, c.sw.solo, c.props.vol]))]);
+const liveSig = () => cur + JSON.stringify([waRange(), Object.values(project.comps).map(k => k.layers.map(c => [c.id, c.type, c.media, c.comp, c.start, c.dur, c.in, c.speed, c.remap, c.freeze, c.sw.audio, c.sw.solo, c.props.vol, c.props.remap]))]);
 function liveStop() {
   for (const n of liveNodes) {                          // fade out over a few milliseconds: cutting a wave mid-swing clicks
     const done = () => { try { n.src.disconnect(); n.gain.disconnect(); n.fade.disconnect(); } catch {} };
@@ -4221,8 +4251,13 @@ async function liveStart() {
     for (const c of comp.layers) {
       if (c.sw.audio === false || (solo && !c.sw.solo)) continue;
       const a = Math.max(c.start, from), b = Math.min(c.start + c.dur, to); if (b <= a) continue;
-      if (c.type === "comp") { if (!c.remap) await place(c.comp, offset + (a - from) / speedMul, speedMul * c.speed, (a - c.start) * c.speed + c.in, (b - c.start) * c.speed + c.in, compGain(c, up)); continue; }
-      if (!isAV(c) || c.remap || c.freeze !== undefined) continue;
+      if (c.type === "comp" && !bentTime(c)) { await place(c.comp, offset + (a - from) / speedMul, speedMul * c.speed, (a - c.start) * c.speed + c.in, (b - c.start) * c.speed + c.in, compGain(c, up)); continue; }
+      if (bentTime(c) && (c.type === "comp" || (isAV(c) && liveCan(media[c.media])))) {
+        const bent = await bentSound(ac, c, a - c.start, b - a); if (!bent) continue;
+        plan.push({ c, buf: bent, rate: speedMul, mul: speedMul, at: planFrom + offset + (a - from) / speedMul, srcOff: 0, len: (b - a) / speedMul, local0: a - c.start, keys: !!(c.props.vol && c.props.vol.keys.length) || !!(up && up.keys), up, also: c.type === "comp" ? audioIdsIn(c.comp) : [] });
+        continue;
+      }
+      if (!isAV(c)) continue;
       const m = media[c.media]; if (!liveCan(m)) continue; m.id = c.media;
       const buf = await decodeAudio(m, ac); if (!buf) continue;
       plan.push({ c, buf, rate: c.speed * speedMul, mul: speedMul, at: planFrom + offset + (a - from) / speedMul, srcOff: c.in + (a - c.start) * c.speed, len: (b - a) / speedMul, local0: a - c.start, keys: !!(c.props.vol && c.props.vol.keys.length) || !!(up && up.keys), up });
@@ -4248,7 +4283,7 @@ async function liveStart() {
     fade.gain.setValueAtTime(1, when + len - edge); fade.gain.linearRampToValueAtTime(0, when + len);
     src.connect(gain).connect(fade).connect(ac.destination);
     try { src.start(when, Math.max(0, off), len * p.rate); } catch { continue; }
-    liveNodes.push({ src, gain, fade }); ids.add(p.c.id);
+    liveNodes.push({ src, gain, fade }); ids.add(p.c.id); for (const x of p.also || []) ids.add(x);
   }
   liveIds = ids; liveBase = { ctx0, T0 };
 }
@@ -4282,18 +4317,20 @@ async function mixAudio(compId, from, to) {
     for (const c of comp.layers) {
       if (c.sw.audio === false || (solo && !c.sw.solo)) continue;
       const a = Math.max(c.start, from), b = Math.min(c.start + c.dur, to); if (b <= a) continue;
-      if (c.type === "comp") { if (!c.remap) await place(c.comp, offset + (a - from) / speedMul, speedMul * c.speed, (a - c.start) * c.speed + c.in, (b - c.start) * c.speed + c.in, compGain(c, up)); continue; }
-      if (!isAV(c) || c.remap || c.freeze !== undefined) continue;   // time-remapped sound is left silent for now
-      const m = media[c.media]; if (!m) continue; m.id = c.media;
-      const buf = await decodeAudio(m, ac); if (!buf) continue;
-      const src = ac.createBufferSource(), gain = ac.createGain();
-      src.buffer = buf; src.playbackRate.value = c.speed * speedMul;
-      const when = offset + (a - from) / speedMul, srcOff = c.in + (a - c.start) * c.speed, len = (b - a) / speedMul;
+      if (c.type === "comp" && !bentTime(c)) { await place(c.comp, offset + (a - from) / speedMul, speedMul * c.speed, (a - c.start) * c.speed + c.in, (b - c.start) * c.speed + c.in, compGain(c, up)); continue; }
+      const bend = bentTime(c); if (!isAV(c) && !(bend && c.type === "comp")) continue;
+      let buf = null;
+      if (bend) buf = await bentSound(ac, c, a - c.start, b - a);
+      else { const m = media[c.media]; if (!m) continue; m.id = c.media; buf = await decodeAudio(m, ac); }
+      if (!buf) continue;
+      const src = ac.createBufferSource(), gain = ac.createGain(), own = bend ? 1 : c.speed;   // a warped piece is already in layer time
+      src.buffer = buf; src.playbackRate.value = own * speedMul;
+      const when = offset + (a - from) / speedMul, srcOff = bend ? 0 : c.in + (a - c.start) * c.speed, len = (b - a) / speedMul;
       const vk = c.props.vol;
       const vol = lt => valueAt(c, "vol", lt) / 100 * (up ? up.fn(c.start + lt) : 1);
       if ((vk && vk.keys.length) || (up && up.keys)) for (let t = 0; t <= len + 0.02; t += 0.02) gain.gain.setValueAtTime(vol(a - c.start + t * speedMul), when + t);
       else gain.gain.value = vol(a - c.start);
-      src.connect(gain).connect(ac.destination); src.start(Math.max(0, when), srcOff, len * c.speed * speedMul); any = true;
+      src.connect(gain).connect(ac.destination); src.start(Math.max(0, when), srcOff, len * own * speedMul); any = true;
     }
   };
   await place(compId, 0, 1, from, to);
