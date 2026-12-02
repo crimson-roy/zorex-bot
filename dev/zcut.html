@@ -117,6 +117,7 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 .fl-remap{display:block;margin:0 auto 6px;border-radius:6px;touch-action:none;cursor:ew-resize}
 .fl-box{display:block;margin:0 auto;touch-action:none;cursor:crosshair}
 .fl-box.idle{opacity:.55}
+.flow .fl-apply{display:block;width:100%;margin-top:6px;min-height:28px;font-weight:800}.flow .fl-apply.pending{background:var(--blade);border-color:var(--blade);color:#fff}.flow .fl-apply:disabled{opacity:.45}
 .fl-quick{display:flex;gap:3px;margin-top:6px}
 .fl-quick button{flex:1;min-width:0;padding:0 2px}
 .fl-presets{margin-top:6px}
@@ -3320,12 +3321,12 @@ function openCurves() {
   const toCurve = e => { const pt = svg.createSVGPoint(); pt.x = e.clientX; pt.y = e.clientY; const p2 = pt.matrixTransform(svg.getScreenCTM().inverse()); return [clamp(p2.x, 0, 1), clamp(1 - p2.y, -0.7, 1.7)]; };
   svg.addEventListener("pointerdown", e => { const h = e.target.closest("[data-ch]"); if (!h) return; drag = +h.dataset.ch; svg.setPointerCapture(e.pointerId); e.preventDefault(); });
   svg.addEventListener("pointermove", e => { if (!drag) return; const [xx, yy] = toCurve(e); if (drag === 1) { curveEdit[0] = xx; curveEdit[1] = yy; } else { curveEdit[2] = xx; curveEdit[3] = yy; } drawCurveEditor(); });
-  svg.addEventListener("pointerup", () => { if (drag && selKeys.size) applyCurve(curveEdit, true); drag = 0; });
+  svg.addEventListener("pointerup", () => { drag = 0; });
 }
 function curvesClick(e) {
   if (e.target.closest("[data-close]")) return closeSheet();
   const del = e.target.closest("[data-cdel]"); if (del) { const u = loadStore("zcut-curves", {}); delete u[del.dataset.cdel]; saveStore("zcut-curves", u); $("#cgrid").innerHTML = curveTiles($("#csearch").value); return; }
-  const tile = e.target.closest("[data-curve]"); if (tile) { curveEdit = allCurves()[tile.dataset.curve].slice(); drawCurveEditor(); if (selKeys.size) applyCurve(curveEdit); return; }
+  const tile = e.target.closest("[data-curve]"); if (tile) { curveEdit = allCurves()[tile.dataset.curve].slice(); drawCurveEditor(); return; }
   if (e.target.closest("[data-capply]")) return applyCurve(curveEdit);
   if (e.target.closest("[data-csave]")) { const n = $("#cname").value.trim(); if (!n) return toast("Type a name first"); const u = loadStore("zcut-curves", {}); u[n] = curveEdit.map(v => +v.toFixed(3)); if (!saveStore("zcut-curves", u)) return toast("This browser won't let the page save"); toast("Saved “" + n + "”"); $("#cgrid").innerHTML = curveTiles($("#csearch").value); }
 }
@@ -3335,7 +3336,7 @@ function curvesClick(e) {
 function flowState() {
   if (flow) return flow;
   const saved = loadStore("zcut-flow", {});
-  flow = { on: false, x: saved.x ?? null, y: saved.y ?? 70, w: saved.w || 190, presets: !!saved.presets, curve: [0.333, 0, 0.667, 1], drag: false, sig: "", raf: 0, range: [-0.15, 1.15], el: null };
+  flow = { on: false, x: saved.x ?? null, y: saved.y ?? 70, w: saved.w || 190, presets: !!saved.presets, curve: [0.333, 0, 0.667, 1], drag: false, pending: false, pendingFor: null, sig: "", raf: 0, range: [-0.15, 1.15], el: null };
   return flow;
 }
 const flowSave = () => saveStore("zcut-flow", { on: flow.on, x: flow.x, y: flow.y, w: flow.w, presets: flow.presets });
@@ -3383,6 +3384,7 @@ function flowBuild() {
     <input type="range" class="fl-range" hidden aria-label="Value">
     <canvas class="fl-remap" hidden></canvas>
     <svg class="fl-box" aria-label="Ease curve"></svg>
+    <button class="fl-apply" data-fl="apply">Apply</button>
     <div class="fl-quick"><button data-flq="Linear">Linear</button><button data-flq="Easy Ease">Ease</button><button data-flq="Ease In">In</button><button data-flq="Ease Out">Out</button></div>
     <div class="fl-presets" hidden><div class="fl-grid"></div><div class="fl-save"><input class="fl-name" placeholder="Preset name" aria-label="Preset name"><button data-fl="save">Save</button></div></div>
     <div class="fl-grip" title="Drag to resize"></div>`;
@@ -3399,21 +3401,19 @@ function flowBuild() {
   dragger(q(".fl-head"), () => { const r = el.getBoundingClientRect(); return [r.left, r.top]; }, (b, dx, dy) => { F.x = b[0] + dx; F.y = b[1] + dy; flowPlace(); });
   dragger(q(".fl-grip"), () => F.w, (w, dx, dy) => { F.w = clamp(w + (Math.abs(dx) > Math.abs(dy) ? dx : dy), 150, Math.min(460, innerWidth - 12)); F.sig = ""; flowDraw(); });
   // drawing the curve: grab whichever handle is nearer
-  const svg = q(".fl-box"); let h = 0, committed = false;
+  const svg = q(".fl-box"); let h = 0;
   const toCurve = e => { const r = svg.getBoundingClientRect(), S = r.width, pad = 12, [lo, hi] = F.range; return [clamp((e.clientX - r.left - pad) / (S - 2 * pad), 0, 1), clamp(lo + (S - pad - (e.clientY - r.top)) / (S - 2 * pad) * (hi - lo), -0.7, 1.7)]; };
   const pull = e => {
     const [x, y] = toCurve(e), i = h === 1 ? 0 : 2; F.curve[i] = +x.toFixed(3); F.curve[i + 1] = +y.toFixed(3);
-    const ctx2 = flowContext();
-    if (ctx2 && ctx2.segs.length) { if (!committed) { commit(); committed = true; } flowApply(F.curve); flowRenderSoon(); }
-    flowDraw();
+    flowHold(); flowDraw();
   };
   svg.addEventListener("pointerdown", e => {
     e.preventDefault(); const [x, y] = toCurve(e), c = F.curve;
     h = Math.hypot(x - c[0], y - c[1]) <= Math.hypot(x - c[2], y - c[3]) ? 1 : 2;
-    F.drag = true; committed = false; svg.setPointerCapture(e.pointerId); pull(e);
+    F.drag = true; svg.setPointerCapture(e.pointerId); pull(e);
   });
   svg.addEventListener("pointermove", e => { if (h) pull(e); });
-  const done = () => { if (!h) return; h = 0; F.drag = false; F.sig = ""; if (committed) render(); else flowDraw(); };
+  const done = () => { if (!h) return; h = 0; F.drag = false; F.sig = ""; flowDraw(); };
   svg.addEventListener("pointerup", done); svg.addEventListener("pointercancel", done);
   // the time remap picture: drag across it to move the playhead
   const rc = q(".fl-remap"); let scrub = false;
@@ -3429,13 +3429,12 @@ function flowBuild() {
     const quick = e.target.closest("[data-flq]"), tile = e.target.closest("[data-curve]"), del = e.target.closest("[data-cdel]"), b = e.target.closest("[data-fl]");
     if (del) { const u = loadStore("zcut-curves", {}); delete u[del.dataset.cdel]; saveStore("zcut-curves", u); F.sig = ""; return flowDraw(); }
     if (quick || tile) {
-      F.curve = allCurves()[quick ? quick.dataset.flq : tile.dataset.curve].slice();
-      const x = flowContext(); if (x && x.segs.length) { commit(); flowApply(F.curve); F.sig = ""; return render(); }
-      toast("Select keyframes to apply this curve"); F.drag = true; flowDraw(); F.drag = false; return;
+      F.curve = allCurves()[quick ? quick.dataset.flq : tile.dataset.curve].slice(); flowHold(); return flowDraw();
     }
     if (!b) return;
     const a = b.dataset.fl, x = flowContext();
     if (a === "close") return toggleFlow(false);
+    if (a === "apply") { if (!x || !x.segs.length) return toast("Select keyframes to apply this curve to"); commit(); const n = flowApply(F.curve); F.pending = false; F.sig = ""; render(); return toast("Curve applied to " + n + " segment" + (n > 1 ? "s" : "")); }
     if (a === "presets") { F.presets = !F.presets; F.sig = ""; flowSave(); return flowDraw(); }
     if (a === "save") { const n = q(".fl-name").value.trim(); if (!n) return toast("Type a name first"); const u = loadStore("zcut-curves", {}); u[n] = F.curve.map(v => +v.toFixed(3)); if (!saveStore("zcut-curves", u)) return toast("This browser won't let the page save"); q(".fl-name").value = ""; F.sig = ""; toast("Saved “" + n + "”"); return flowDraw(); }
     if (!x) return;
@@ -3451,6 +3450,8 @@ function flowBuild() {
   });
   addEventListener("resize", () => { if (F.on) { F.sig = ""; flowDraw(); } });
 }
+// remember that the drawn curve is waiting for Apply, and which segment it was drawn over
+function flowHold() { const x = flowContext(); flow.pending = true; flow.pendingFor = x && x.seg ? x.seg[0] : null; }
 let flowRenderRaf = 0;
 function flowRenderSoon() { if (!flowRenderRaf) flowRenderRaf = requestAnimationFrame(() => { flowRenderRaf = 0; render(); }); }
 function flowPlace() {
@@ -3476,17 +3477,22 @@ function flowDraw() {
   if (x) sub = name + (seg ? " · " + timecode(x.c.start + seg[0].t).slice(3) + " → " + timecode(x.c.start + seg[1].t).slice(3) + (x.segs.length > 1 ? " (+" + (x.segs.length - 1) + ")" : "") + (seg[0].ease === "hold" ? " · Hold" : "") : " · needs two keyframes");
   q(".fl-sub").textContent = sub;
   // the curve always reflects the keyframes themselves (never a stale or default line)
-  if (!F.drag && seg) F.curve = segCurve(seg[0], seg[1]);
+  if (F.pending && F.pendingFor && (!seg || seg[0] !== F.pendingFor)) F.pending = false;   // moved to another segment: read that one
+  if (F.pending && !F.pendingFor && seg) F.pendingFor = seg[0];
+  if (!F.drag && !F.pending && seg) F.curve = segCurve(seg[0], seg[1]);
   if (!F.drag) F.range = [Math.min(-0.15, F.curve[1] - 0.12, F.curve[3] - 0.12), Math.max(1.15, F.curve[1] + 0.12, F.curve[3] + 0.12)];
   const [lo, hi] = F.range, pad = 12, X = v => pad + v * (S - 2 * pad), Y = v => S - pad - (v - lo) / (hi - lo) * (S - 2 * pad), c = F.curve;
-  const hold = seg && seg[0].ease === "hold" && !F.drag;
+  const hold = seg && seg[0].ease === "hold" && !F.drag && !F.pending;
+  const cur0 = F.pending && seg ? segCurve(seg[0], seg[1]) : null;       // faint line: what the keyframes have now
   const path = hold ? `M${X(0)},${Y(0)} H${X(1)} V${Y(1)}` : `M${X(0)},${Y(0)} C${X(c[0])},${Y(c[1])} ${X(c[2])},${Y(c[3])} ${X(1)},${Y(1)}`;
   let dot = "";
   if (seg) { const u = (localT(x.c) - seg[0].t) / ((seg[1].t - seg[0].t) || 1); if (u >= 0 && u <= 1) dot = `<circle cx="${X(u)}" cy="${Y(hold ? (u >= 1 ? 1 : 0) : easeU({ curve: c }, {}, u))}" r="3.5" fill="#fff"/>`; }
   const svg = q(".fl-box"); svg.setAttribute("width", S); svg.setAttribute("height", S); svg.classList.toggle("idle", !seg);
   svg.innerHTML = `<rect x="${X(0)}" y="${Y(1)}" width="${X(1) - X(0)}" height="${Y(0) - Y(1)}" fill="#121418" stroke="#2b2f38"/><path d="M${X(0)},${Y(0)} L${X(1)},${Y(1)}" stroke="#2b2f38" stroke-dasharray="4 4" fill="none"/>` +
     (hold ? "" : `<path d="M${X(0)},${Y(0)} L${X(c[0])},${Y(c[1])} M${X(1)},${Y(1)} L${X(c[2])},${Y(c[3])}" stroke="#8d93a1" fill="none"/>`) +
+    (cur0 ? `<path d="M${X(0)},${Y(0)} C${X(cur0[0])},${Y(cur0[1])} ${X(cur0[2])},${Y(cur0[3])} ${X(1)},${Y(1)}" stroke="#8d93a1" stroke-width="1.5" stroke-dasharray="3 3" fill="none"/>` : "") +
     `<path d="${path}" stroke="#ff5a3c" stroke-width="2.5" fill="none"/>` + (hold ? "" : `<circle cx="${X(c[0])}" cy="${Y(c[1])}" r="7" fill="#ffd34d"/><circle cx="${X(c[2])}" cy="${Y(c[3])}" r="7" fill="#ffd34d"/>`) + dot;
+  const ap = q(".fl-apply"); ap.disabled = !(x && x.segs.length); ap.classList.toggle("pending", F.pending && !ap.disabled);
   // property section (Time Remap and any picked property)
   const row = q(".fl-prop"), range = q(".fl-range"), rc = q(".fl-remap");
   row.hidden = range.hidden = !showProp; rc.hidden = !isR;
@@ -3998,6 +4004,7 @@ function openComp(id) {
   selected = null; multi.clear(); selKeys.clear(); closeSheet(); render(); seek(T);
 }
 function renderTabs() {
+  if (project.comps.main && !tabs.includes("main")) tabs.unshift("main");     // the main comp always has its tab, also after reopening inside another comp
   $("#tabs").innerHTML = `<button class="tab${view === "queue" ? " on" : ""}" data-tab="queue">Render Queue${queue.length ? ` (${queue.length})` : ""}</button>` +
     tabs.map(id => `<button class="tab${view === "comp" && id === cur ? " on" : ""}" data-tab="${id}">${esc(project.comps[id].name)}${id !== "main" ? `<span class="x" data-closetab="${id}" aria-label="Close tab">×</span>` : ""}</button>`).join("") +
     "";
@@ -4093,6 +4100,10 @@ function demux(mediaId) {
     });
   })();
 }
+// Browsers stretch timers to a second or more in a background window, which made rendering look frozen.
+// These two waits are not timers: a message to ourselves, and the codec saying it has room again.
+const tick = (() => { const ch = new MessageChannel(), q = []; ch.port1.onmessage = () => q.shift()(); return () => new Promise(r => { q.push(r); ch.port2.postMessage(0); }); })();
+const dequeued = codec => new Promise(res => { let done = false; const go = () => { if (done) return; done = true; clearTimeout(to); codec.removeEventListener("dequeue", go); res(); }; const to = setTimeout(go, 60); codec.addEventListener("dequeue", go); });
 class DecodeSource {
   constructor(d) { this.d = d; this.S = d.samples; this.frames = []; this.next = 0; this.dec = null; this.err = null; this.back = []; this.keepFrom = null; }
   keep(fr) {                                          // copy a decoded frame so going backwards doesn't need another decode
@@ -4131,8 +4142,8 @@ class DecodeSource {
       }
       const s = this.S[this.next++];
       this.dec.decode(new EncodedVideoChunk({ type: s.key ? "key" : "delta", timestamp: Math.round(s.ts * 1e6), duration: Math.round(s.dur * 1e6), data: s.data }));
-      if (this.dec.decodeQueueSize > 4) await new Promise(r => setTimeout(r, 1));
-      else if (guard % 8 === 7) await new Promise(r => setTimeout(r, 0));
+      if (this.dec.decodeQueueSize > 4) { await dequeued(this.dec); await tick(); }
+      else if (guard % 8 === 7) await tick();
     }
     return null;
   }
@@ -4375,9 +4386,9 @@ async function exportComp(q) {
       const vf = new VideoFrame(cv, { timestamp: Math.round(i * 1e6 / fps), duration: Math.round(1e6 / fps) });
       const tc = performance.now(); stats.draw += tc - tb;
       venc.encode(vf, { keyFrame: i % (fps * 2) === 0 }); vf.close();
-      while (venc.encodeQueueSize > 8) await new Promise(r => setTimeout(r, 5));
+      while (venc.encodeQueueSize > 8) await dequeued(venc);
       stats.enc += performance.now() - tc;
-      if (i % 3 === 0) { q.p = (i + 1) / frames; const b = bar(); if (b) b.style.width = Math.round(q.p * 100) + "%"; updateClock(); await new Promise(r => setTimeout(r, 0)); }
+      if (i % 3 === 0) { q.p = (i + 1) / frames; const b = bar(); if (b) b.style.width = Math.round(q.p * 100) + "%"; const lab = b && b.closest(".qitem").querySelector("small"); if (lab) lab.textContent = `Rendering frame ${i + 1} of ${frames} · ${q.fmt}`; updateClock(); await tick(); }
     }
     await venc.flush(); venc.close();
     if (audio) {
@@ -4611,7 +4622,13 @@ function pixelMotion(A, B, fr, L) {
 const hardTime = c => c.remap || c.speed > 4 || c.speed < 0.25;
 // footage inside a compiled comp needs the same preview cache when the comp layer is the one being remapped
 const needsCache = c => c.type === "video" && (hardTime(c) || c.sw.fb || allLayers().some(o => o.type === "comp" && hardTime(o) && project.comps[o.comp] && project.comps[o.comp].layers.includes(c)));
-function neededFrames(c) {
+const neededMemo = new WeakMap();
+function neededFrames(c) {                              // asked for on every redraw: remember it until the timing changes
+  const key = JSON.stringify([c.dur, c.in, c.speed, c.remap, c.freeze, c.props.remap, c.media]), hit = neededMemo.get(c);
+  if (hit && hit.key === key) return hit.set;
+  const set = computeFrames(c); neededMemo.set(c, { key, set }); return set;
+}
+function computeFrames(c) {
   const set = new Set(), step = 1 / CACHE_FPS / 2;
   for (let t = 0; t <= c.dur; t += step) set.add(Math.round(srcTime(c, t) * CACHE_FPS));
   return set;
@@ -4625,10 +4642,16 @@ function scheduleCache() { clearTimeout(cacheTimer); cacheTimer = setTimeout(bui
 async function buildCache() {
   if (cacheBusy) return scheduleCache();
   const jobs = allLayers().filter(needsCache); if (!jobs.length) return;
+  if (playing || exporting) return scheduleCache();      // the decoder belongs to playback and rendering
+  if (cacheTotal >= CACHE_MAX) {                         // full: throw away frames nothing uses any more
+    const used = {}; for (const c of jobs) { const u = used[c.media] ||= new Set(); for (const i of neededFrames(c)) u.add(i); }
+    for (const id in cache) for (const [i, bmp] of cache[id]) if (!used[id] || !used[id].has(i)) { bmp.close(); cache[id].delete(i); cacheTotal--; }
+    if (cacheTotal >= CACHE_MAX) return;
+  }
   cacheBusy = true; let later = false;
   try {
     for (const c of jobs) {
-      if (playing && !(T >= c.start && T < c.start + c.dur)) { later = true; continue; }
+      if (playing || exporting) { later = true; break; }
       const m = media[c.media]; if (!m) continue;
       const store = cache[c.media] ||= new Map();
       const todo = [...neededFrames(c)].filter(i => !store.has(i)).sort((a, b) => a - b);
@@ -4650,7 +4673,7 @@ async function buildCache() {
             const i = Math.round(meta.mediaTime * CACHE_FPS);
             if (todo.includes(i) && cacheTotal < CACHE_MAX) grab(i);
             if (++frames % 10 === 0) paintCacheBars();
-            if (meta.mediaTime >= hi || cacheTotal >= CACHE_MAX || !allLayers().includes(c)) return end();
+            if (meta.mediaTime >= hi || cacheTotal >= CACHE_MAX || playing || exporting || !allLayers().includes(c)) return end();
             v.requestVideoFrameCallback(onFrame);
           };
           v.requestVideoFrameCallback(onFrame); v.onended = end; v.play().catch(end);
@@ -4662,6 +4685,7 @@ async function buildCache() {
         if (store.has(i)) continue;
         if (cacheTotal >= CACHE_MAX) { toast("Preview cache is full: lower the preview resolution or shorten the remap"); break; }
         if (!allLayers().includes(c)) break;
+        if (playing || exporting) { later = true; break; }
         v.currentTime = Math.min(i / CACHE_FPS, Math.max(0, m.dur - 0.04));
         await new Promise(r => { v.onseeked = r; setTimeout(r, 1500); });
         await grab(i);
@@ -4733,7 +4757,7 @@ function syncComp(compId, t, rate, live, audioAllowed = true) {
     const target = srcTime(c, local), vol = valueAt(c, "vol", local) / 100;
     const fromCache = needsCache(c) && cachedFrame(c, local);
     const r = activeFx(c).some(i => i.type === "postime") ? 0 : rate * (c.remap ? (srcTime(c, local + 0.05) - target) / 0.05 : c.freeze !== undefined ? 0 : c.speed);
-    if (rate > 0 && r >= 0.25 && r <= 4) {
+    if (rate > 0 && r >= 0.0625 && r <= 8) {              // slow and fast parts of a ramp play as video too, instead of seeking every frame
       const quiet = livePending || liveIds.has(c.id) || !audioOn || vol <= 0, drift = el.currentTime - target;
       // a silent picture can run a touch faster or slower to stay with the sound, with no visible seek
       const want = clamp(quiet && playing && !c.remap && !el.seeking && Math.abs(drift) > 0.045 ? r * (1 - clamp(drift * 0.6, -0.1, 0.1)) : r, 0.0625, 16);
