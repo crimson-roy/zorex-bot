@@ -158,6 +158,9 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 .split-p{display:none}
 @media (min-width:800px){.split-h{grid-area:split;height:9px}.split-p{display:block;grid-column:1;grid-row:2/4;justify-self:end;width:9px;cursor:ew-resize;background:linear-gradient(90deg,transparent 4px,#5a6070 4px 5px,transparent 5px)}#app.noproj .split-p{display:none}}
 .split:hover::after,.split.on::after{background:var(--blade)}.split-p:hover,.split-p.on{background:linear-gradient(90deg,transparent 3px,var(--blade) 3px 6px,transparent 6px)}
+.tsline{display:flex;align-items:center;gap:8px;font-size:13px;margin:6px 2px}
+.tshold{border:1px solid var(--line);border-radius:8px;margin:8px 0;padding:2px 10px 6px}.tshold legend{font-size:12px;color:var(--mute);padding:0 4px}
+.tsd .kvbox{max-height:94vh;overflow-y:auto}
 .kvd{position:fixed;inset:0;z-index:90;background:#0008;display:flex;align-items:center;justify-content:center;padding:16px}
 .kvbox{width:min(360px,100%);background:#262a31;border:1px solid #ffffff1f;border-radius:12px;box-shadow:0 18px 50px #000a;padding:14px 16px;color:#e7e9ee}
 .kvbox h3{margin:0 0 12px;font-size:14px;text-align:center;font-weight:700}
@@ -2079,6 +2082,69 @@ function freeze() {
   commit(); enableRemap(c); remapPreset(c, "hold"); if (!c.open) c.open = 1; activeProp = "remap"; render(); toast("Frame held from the playhead (a Time Remap hold keyframe)");
 }
 function setSpeed(c, s) { const srcLen = c.dur * c.speed, old = c.dur; c.speed = s; c.dur = srcLen / s; const r = c.dur / old; for (const k in c.props) for (const q of c.props[k].keys) q.t = +(q.t * r).toFixed(3); }
+// ---------- Time Stretch (After Effects): stretch factor % = length. Higher is slower, lower is faster, negative reverses ----------
+const stretchOf = c => c.remap || !isMedia(c) ? c.stretch || 100 : 100 / c.speed;
+function reverseRemap(c) {
+  const p = c.props.remap; if (!p || !p.keys.length) return;
+  const asc = p.keys.slice().sort((a, b) => a.t - b.t), flipped = asc.map(q => ({ ...q, t: +Math.max(0, c.dur - 1 / FPS - q.t).toFixed(4), ei: q.eo, eo: q.ei, curve: undefined, ease: q.ease === "hold" ? "linear" : q.ease }));
+  for (let i = 0; i < asc.length - 1; i++) { const cv0 = asc[i].curve, n = flipped[i + 1]; if (cv0) n.curve = [1 - cv0[2], 1 - cv0[3], 1 - cv0[0], 1 - cv0[1]]; if (asc[i].ease === "hold") n.ease = "linear"; }
+  for (const q of flipped) { for (const k of ["ei", "eo", "curve"]) if (q[k] === undefined) delete q[k]; }
+  p.keys = flipped.sort((a, b) => a.t - b.t);
+}
+// hold: which moment stays where it is: the layer's "start", the "current" frame, or the layer's "end"
+function stretchLayer(c, pct, hold = "start") {
+  const mag = Math.abs(pct); if (!isFinite(mag) || mag < 0.01) return false;
+  const oldDur = c.dur, ratio = mag / stretchOf(c), dur = Math.max(1 / FPS, oldDur * ratio), r = dur / oldDur, oldStart = c.start;
+  const pivot = hold === "end" ? oldStart + oldDur : hold === "current" ? clamp(T, oldStart, oldStart + oldDur) : oldStart;
+  if (isMedia(c) && !c.remap) c.speed = 100 / mag; else c.stretch = mag;
+  c.dur = +dur.toFixed(5);
+  for (const k in c.props) for (const q of c.props[k].keys) q.t = +(q.t * r).toFixed(4);
+  c.start = +(pivot - (pivot - oldStart) * r).toFixed(5);
+  if (pct < 0) {                                          // reverse: play the same footage backwards with two remap keyframes
+    if (isMedia(c)) { if (!c.remap) { c.stretch = mag; const keepKeys = c.in; enableRemap(c); c.in = keepKeys; remapPreset(c, "reverse"); } else reverseRemap(c); if (!c.open) c.open = 1; }
+  }
+  if (c.start < 0) {                                      // the comp starts at 0: trim whatever would fall before it
+    const d = -c.start; c.start = 0; c.dur = Math.max(1 / FPS, c.dur - d); if (isMedia(c) && !c.remap) c.in += d * c.speed;
+    for (const k in c.props) for (const q of c.props[k].keys) q.t = +(q.t - d).toFixed(4);
+  }
+  return true;
+}
+function openTimeStretch() {
+  const list = targets().filter(c => !c.sw.lock); if (!list.length) return toast("Select a layer first");
+  const c = list[0], now = +stretchOf(c).toFixed(3), single = list.length === 1;
+  const box = document.createElement("div"); box.className = "kvd tsd";
+  box.innerHTML = `<div class="kvbox" role="dialog" aria-label="Time Stretch" style="width:min(420px,100%)"><h3>Time Stretch</h3>
+    <div class="kvrow"><label for="tsf">Stretch Factor:</label><input id="tsf" inputmode="decimal" autocomplete="off" value="${now}"><span class="u">%</span></div>
+    <div class="kvrow"><label></label><span id="tshint" class="u"></span><span></span></div>
+    ${single ? `<div class="kvrow"><label for="tsd">New Duration:</label><input id="tsd" inputmode="numeric" autocomplete="off" value="${timecode(c.dur)}"><span class="u">tc</span></div>` : `<p class="note">Applies to ${list.length} layers.</p>`}
+    <label class="tsline"><input type="checkbox" id="tsrev"> Reverse (play backwards)</label>
+    <fieldset class="tshold"><legend>Hold in place</legend>${[["start", "Layer start"], ["current", "Current frame"], ["end", "Layer end"]].map(([v, n], i) => `<label class="tsline"><input type="radio" name="tshold" value="${v}"${i ? "" : " checked"}> ${n}</label>`).join("")}</fieldset>
+    <div class="chz-grid">${[25, 50, 100, 200, 400].map(v => `<button data-tsq="${v}">${v}%</button>`).join("")}</div>
+    <div class="kvbtns"><button data-kv="cancel">Cancel</button><button class="ok" data-kv="ok">OK</button></div></div>`;
+  document.body.appendChild(box);
+  const q = x => box.querySelector(x);
+  const factor = () => { const v = parseFloat(q("#tsf").value); return isFinite(v) && Math.abs(v) >= 0.01 ? (q("#tsrev").checked ? -Math.abs(v) : v) : NaN; };
+  const show = from => {
+    const f = factor(); if (!isFinite(f)) { q("#tshint").textContent = "Type a percentage"; return; }
+    q("#tshint").textContent = "= " + +(100 / Math.abs(f)).toFixed(3) + "× speed" + (f < 0 ? ", reversed" : f > 100 ? " (slower)" : f < 100 ? " (faster)" : "");
+    if (single && from !== "d") q("#tsd").value = timecode(c.dur * Math.abs(f) / stretchOf(c));
+  };
+  const apply = () => {
+    const f = factor(); if (!isFinite(f)) return toast("Type a stretch percentage");
+    const hold = q("input[name=tshold]:checked").value; box.remove();
+    if (Math.abs(f - now) < 1e-3 && f > 0) return;
+    commit(); for (const x of list) stretchLayer(x, f, hold); render(); seek(T); refreshSheet();
+    toast("Time stretched to " + +Math.abs(f).toFixed(2) + "%" + (f < 0 ? ", reversed" : ""));
+  };
+  box.addEventListener("input", e => {
+    if (e.target.id === "tsd") { try { const d = parseTCInput(e.target.value); if (d > 0) { q("#tsf").value = +(d / c.dur * stretchOf(c)).toFixed(3); show("d"); } } catch {} return; }
+    show("f");
+  });
+  box.addEventListener("keydown", e => { e.stopPropagation(); if (e.key === "Enter") apply(); else if (e.key === "Escape") box.remove(); });
+  box.addEventListener("pointerdown", e => { if (e.target === box) box.remove(); });
+  box.addEventListener("click", e => { const quick = e.target.closest("[data-tsq]"); if (quick) { q("#tsf").value = quick.dataset.tsq; return show("f"); } const b = e.target.closest("[data-kv]"); if (b) { if (b.dataset.kv === "ok") apply(); else box.remove(); } });
+  show("f"); q("#tsf").focus(); q("#tsf").select();
+}
 function moveLayer(c, dir) { const i = L().indexOf(c), j = clamp(i + dir, 0, L().length - 1); if (i === j) return; commit(); L().splice(i, 1); L().splice(j, 0, c); render(); }
 function toggleSw(c, k) { commit(); c.sw[k] = k === "audio" ? c.sw.audio === false : !c.sw[k]; if (k === "td" && !c.sw.td) for (const [p] of PROPS.three) delete c.props[p]; render(); refreshSheet(); }
 
@@ -2565,7 +2631,7 @@ function propsFor(c, group) {
   if (group === "time") return c.remap ? PROPS.remap : [];
   const all = [];                                      // "keys": everything this layer can animate
   if (c.type !== "audio") all.push(...PROPS.transform, ...(c.sw.td ? PROPS.three : []), ...PROPS.effects, ...fxProps(c));
-  if (isAV(c)) all.push(...PROPS.audio);
+  if (isAV(c) || c.type === "comp") all.push(...PROPS.audio);
   if (c.remap) all.push(...PROPS.remap);
   return all;
 }
@@ -2588,7 +2654,7 @@ function subMenu(c) {
     list.push(["remap", "remap", c.remap ? "Remap on" : "Time remap", c.remap ? "on" : ""], SEP, ["rp:ramp", "ramp", "Speed ramp"], ["rp:reverse", "reverse", "Reverse layer"], ["rp:hold", "freeze", "Hold here"], ["freeze", "freeze", "Freeze frame"]);
     if (c.remap) list.push(["rp:normal", "reset", "Normal"]);
     if (c.type === "video") list.push(["fb", "freeze", c.sw.fb === 2 ? "Blend: Pixel Motion" : c.sw.fb ? "Blend: Frame Mix" : "Frame blending", c.sw.fb ? "on" : ""]);
-    list.push(SEP, ["m:speed", "speed", "Time stretch"]);
+    list.push(SEP, ["tstretch", "speed", "Time Stretch…"], ["m:speed", "speed", "Speed presets"]);
     return { label: "Time", list };
   }
   if (menu === "speed") return { label: c.remap ? "Speed (Time remap is on)" : "Speed · time stretch", list: [["m:" + (c.type === "audio" ? "" : "time"), "back", "Back", "back"], SEP, ...[0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4].map(v => ["sp:" + v, "speed", v + "x", Math.abs(c.speed - v) < 0.01 ? "on" : ""])] };
@@ -2616,7 +2682,7 @@ function actions() {
       ["flow", "ramp", "Floating ease", flow && flow.on ? "on" : ""], ["kcurves", "ramp", "Ease Presets"], ["graph", "ramp", "Graph Editor", graphOn ? "on" : ""], ["|"], ["kcopy", "copy", "Copy"], ["kpaste", "paste", "Paste"], ["kdel", "del", "Delete", "danger"]] };
   }
   const SEP = ["|"], TRIMS = [["gostart", "gostart", "Go to start"], ["goend", "goend", "Go to end"], SEP, ["movein", "movein", "Start here"], ["moveout", "moveout", "End here"], ["cutin", "cutin", "Cut start"], ["cutout", "cutout", "Cut end"]];
-  if (multi.size) return { label: multi.size + " layers", list: [["back", "back", "Done", "back"], SEL, SEP, ["compile", "compile", "Compile"], SEP, ...TRIMS, SEP, ["duplicate", "dup", "Duplicate"], ["copy", "copy", "Copy"], ["delete", "del", "Delete", "danger"], SEP, ["reveal", "reveal", "Reveal"]] };
+  if (multi.size) return { label: multi.size + " layers", list: [["back", "back", "Done", "back"], SEL, SEP, ["compile", "compile", "Compile"], ["tstretch", "speed", "Time Stretch"], SEP, ...TRIMS, SEP, ["duplicate", "dup", "Duplicate"], ["copy", "copy", "Copy"], ["delete", "del", "Delete", "danger"], SEP, ["reveal", "reveal", "Reveal"]] };
   if (c) {
     const s = c.sw, list = [["back", "back", "Back", "back"], SEL, SEP];
     if (c.type === "comp") list.push(["opencomp", "open", "Open comp"]);
@@ -2631,7 +2697,8 @@ function actions() {
     if (!matchMedia("(min-width:800px)").matches) list.push(["fxsheet", "fx", "Adjust", (c.fx && c.fx.length) ? "" : ""]);
     list.push(["m:keys", "key", "Keyframe"], SEP, ["compile", "compile", "Compile"], SEP, ["split", "split", "Split"], ...TRIMS, SEP, ["duplicate", "dup", "Duplicate"], ["copy", "copy", "Copy"], ["paste", "paste", "Paste"], ["delete", "del", "Delete", "danger"], SEP);
     if (isMedia(c)) list.push(["m:time", "remap", "Time", c.remap ? "on" : ""], ["m:speed", "speed", "Speed"]);
-    if (isAV(c)) list.push(["m:audio", "vol", "Volume"]);
+    list.push(["tstretch", "speed", "Time Stretch"]);
+    if (isAV(c) || c.type === "comp") list.push(["m:audio", "vol", "Volume"]);
     if (isMedia(c)) list.push(SEP);
     if (c.type === "text") list.push(["text", "edit", "Edit text"]);
     if (c.type !== "audio") list.push(["m:transform", "transform", "Transform"], ["m:effects", "fx", "Effects"], ["mb", "mb", "Motion blur", s.mb ? "on" : ""], ...(c.type === "adjust" && !s.td ? [] : [["td", "3d", "3D layer", s.td ? "on" : ""]]), SEP);
@@ -2755,6 +2822,7 @@ function run(act) {
   if (act === "text") return c && c.type === "text" ? openSheet("text") : addText();
   if (act === "paste") return smartPaste();
   if (act === "flow") return toggleFlow();
+  if (act === "tstretch") return openTimeStretch();
   if (act === "markers") return openMarkerChooser();
   if (act === "adjust") return addAdjustment();
   if (act === "blend") return openBlendChooser();
@@ -3889,10 +3957,31 @@ function compile(ids, mode = "move", name) {
   commit();
   const keep = mode === "keep" && list.length === 1, t0 = Math.min(...list.map(c => c.start)), t1 = Math.max(...list.map(c => c.start + c.dur));
   const id = "c" + uid(); project.n++;
-  const inner = list.map(c => { const d = JSON.parse(JSON.stringify(c)); d.start -= t0; if (keep) { d.props = {}; d.fx = []; d.sw = { eye: true, solo: false, lock: false, mb: false, td: false }; d.remap = false; } return d; });
-  project.comps[id] = { id, name: name || "Comp " + project.n, layers: inner, T: 0 };
-  const src = list[0], layer = newLayer({ type: "comp", comp: id, name: project.comps[id].name, start: t0, dur: t1 - t0, in: 0 });
-  if (keep) { layer.props = JSON.parse(JSON.stringify(src.props)); layer.fx = JSON.parse(JSON.stringify(src.fx || [])); layer.sw = { ...src.sw }; if (src.props.remap) delete layer.props.remap; }
+  const copyOf = o => JSON.parse(JSON.stringify(o)), src = list[0];
+  // "keep" (After Effects "leave all attributes"): the new comp holds the plain footage, full length;
+  // trim, speed, Time Remap, freeze, effects and keyframes all stay on the comp layer that replaces it.
+  const media0 = keep && isMedia(src) && srcDur(src) > 0, full = keep ? (media0 ? srcDur(src) : src.dur) : t1 - t0;
+  const needsFootage = i => i.type === "zobjectmatte" || i.type === "zselectobject";       // these read the footage itself, so they stay with it
+  const inner = list.map(c => {
+    const d = copyOf(c);
+    if (!keep) { d.start -= t0; return d; }
+    d.start = 0; d.in = 0; d.speed = 1; d.dur = full; d.props = {}; d.fx = (c.fx || []).filter(needsFootage).map(copyOf);
+    for (const i of d.fx) for (const p of FX[i.type].p) { const k = fxKey(i, p[0]); if (c.props[k]) d.props[k] = copyOf(c.props[k]); }
+    d.sw = { eye: true, audio: true, solo: false, lock: false, mb: false, td: false, ...(c.sw.fb ? { fb: c.sw.fb } : {}) };
+    d.remap = false; delete d.freeze; delete d.blend; delete d.stretch;
+    return d;
+  });
+  project.comps[id] = { id, name: name || "Comp " + project.n, layers: inner, T: 0, ...(keep ? { dur: +full.toFixed(4) } : {}) };
+  const here = project.comps[cur]; for (const k of ["w", "h", "fps", "bg"]) if (here[k] !== undefined) project.comps[id][k] = here[k];
+  const layer = newLayer({ type: "comp", comp: id, name: project.comps[id].name, start: t0, dur: t1 - t0, in: 0 });
+  if (keep) {
+    layer.in = media0 ? src.in : 0; layer.speed = media0 ? src.speed : 1; layer.dur = src.dur;
+    layer.props = copyOf(src.props); layer.fx = copyOf((src.fx || []).filter(i => !needsFootage(i))); for (const i of (src.fx || []).filter(needsFootage)) for (const p of FX[i.type].p) delete layer.props[fxKey(i, p[0])];
+    layer.sw = { ...src.sw }; delete layer.sw.fb;
+    for (const k of ["remap", "freeze", "blend", "stretch", "open", "show"]) if (src[k] !== undefined) layer[k] = copyOf(src[k]);
+    registerFx(layer);
+  }
+  else if (list.length === 1 && src.blend) { layer.blend = src.blend; delete inner[0].blend; }   // a lone layer's blend mode must still mix with what is below
   const at = L().indexOf(list[0]);
   for (const c of list) L().splice(L().indexOf(c), 1);
   L().splice(at, 0, layer);
@@ -4090,6 +4179,12 @@ async function prepareFrame(compId, t, jobs = []) {
   }
   return jobs;
 }
+// the volume of the compiled layers around a sound, as a function of time inside their comp
+function compGain(c, outer) {
+  const keys = !!(c.props.vol && c.props.vol.keys.length);
+  const fn = t => { const lt = (t - c.in) / c.speed; return valueAt(c, "vol", lt) / 100 * (outer ? outer.fn(c.start + lt) : 1); };
+  return { fn, keys: keys || !!(outer && outer.keys) };
+}
 // ---------- live audio ----------
 // Preview sound uses the same scheduled Web Audio mix as the export: every layer's audio is decoded once and started at an
 // exact time on one clock, so layers stay in sync with each other and with the picture (media elements drift and stutter).
@@ -4120,17 +4215,17 @@ async function liveStart() {
   if (ac.state !== "running") ac.resume().catch(() => {});
   const token = ++liveToken; liveStale = 0; livePending = true; liveStop(); liveLastSig = liveSig(); liveLastT = null;
   const planFrom = T, planTo = Math.max(planFrom, waRange().b), plan = [];
-  const place = async (cid, offset, speedMul, from, to) => {
+  const place = async (cid, offset, speedMul, from, to, up) => {
     const comp = project.comps[cid]; if (!comp) return;
     const solo = comp.layers.some(c => c.sw.solo);
     for (const c of comp.layers) {
       if (c.sw.audio === false || (solo && !c.sw.solo)) continue;
       const a = Math.max(c.start, from), b = Math.min(c.start + c.dur, to); if (b <= a) continue;
-      if (c.type === "comp") { if (!c.remap) await place(c.comp, offset + (a - from) / speedMul, speedMul * c.speed, (a - c.start) * c.speed + c.in, (b - c.start) * c.speed + c.in); continue; }
+      if (c.type === "comp") { if (!c.remap) await place(c.comp, offset + (a - from) / speedMul, speedMul * c.speed, (a - c.start) * c.speed + c.in, (b - c.start) * c.speed + c.in, compGain(c, up)); continue; }
       if (!isAV(c) || c.remap || c.freeze !== undefined) continue;
       const m = media[c.media]; if (!liveCan(m)) continue; m.id = c.media;
       const buf = await decodeAudio(m, ac); if (!buf) continue;
-      plan.push({ c, buf, rate: c.speed * speedMul, mul: speedMul, at: planFrom + offset + (a - from) / speedMul, srcOff: c.in + (a - c.start) * c.speed, len: (b - a) / speedMul, local0: a - c.start, keys: !!(c.props.vol && c.props.vol.keys.length) });
+      plan.push({ c, buf, rate: c.speed * speedMul, mul: speedMul, at: planFrom + offset + (a - from) / speedMul, srcOff: c.in + (a - c.start) * c.speed, len: (b - a) / speedMul, local0: a - c.start, keys: !!(c.props.vol && c.props.vol.keys.length) || !!(up && up.keys), up });
     }
   };
   try { await place(cur, 0, 1, planFrom, planTo); } catch {}
@@ -4146,8 +4241,8 @@ async function liveStart() {
     if (len <= 0.005) continue;
     const src = ac.createBufferSource(), gain = ac.createGain(), when = ctx0 + delay, cut = p.len - len;
     src.buffer = p.buf; src.playbackRate.value = p.rate;
-    if (p.keys) for (let t = 0; t <= len + 0.02; t += 0.02) gain.gain[t ? "linearRampToValueAtTime" : "setValueAtTime"](clamp(valueAt(p.c, "vol", p.local0 + (cut + t) * p.mul) / 100, 0, 2), when + t);
-    else gain.gain.value = clamp(valueAt(p.c, "vol", 0) / 100, 0, 2);
+    if (p.keys) for (let t = 0; t <= len + 0.02; t += 0.02) { const lt = p.local0 + (cut + t) * p.mul; gain.gain[t ? "linearRampToValueAtTime" : "setValueAtTime"](clamp(valueAt(p.c, "vol", lt) / 100 * (p.up ? p.up.fn(p.c.start + lt) : 1), 0, 2), when + t); }
+    else gain.gain.value = clamp(valueAt(p.c, "vol", 0) / 100 * (p.up ? p.up.fn(p.c.start + p.local0) : 1), 0, 2);
     const fade = ac.createGain(), edge = Math.min(0.008, len / 3);
     fade.gain.setValueAtTime(0, when); fade.gain.linearRampToValueAtTime(1, when + edge);
     fade.gain.setValueAtTime(1, when + len - edge); fade.gain.linearRampToValueAtTime(0, when + len);
@@ -4181,13 +4276,13 @@ async function decodeAudio(m, ac) {
 async function mixAudio(compId, from, to) {
   const dur = to - from, rate = 48000, ac = new OfflineAudioContext(2, Math.max(1, Math.ceil(dur * rate)), rate);
   let any = false;
-  const place = async (cid, offset, speedMul, from, to) => {
+  const place = async (cid, offset, speedMul, from, to, up) => {
     const comp = project.comps[cid]; if (!comp) return;
     const solo = comp.layers.some(c => c.sw.solo);
     for (const c of comp.layers) {
       if (c.sw.audio === false || (solo && !c.sw.solo)) continue;
       const a = Math.max(c.start, from), b = Math.min(c.start + c.dur, to); if (b <= a) continue;
-      if (c.type === "comp") { if (!c.remap) await place(c.comp, offset + (a - from) / speedMul, speedMul * c.speed, (a - c.start) * c.speed + c.in, (b - c.start) * c.speed + c.in); continue; }
+      if (c.type === "comp") { if (!c.remap) await place(c.comp, offset + (a - from) / speedMul, speedMul * c.speed, (a - c.start) * c.speed + c.in, (b - c.start) * c.speed + c.in, compGain(c, up)); continue; }
       if (!isAV(c) || c.remap || c.freeze !== undefined) continue;   // time-remapped sound is left silent for now
       const m = media[c.media]; if (!m) continue; m.id = c.media;
       const buf = await decodeAudio(m, ac); if (!buf) continue;
@@ -4195,8 +4290,9 @@ async function mixAudio(compId, from, to) {
       src.buffer = buf; src.playbackRate.value = c.speed * speedMul;
       const when = offset + (a - from) / speedMul, srcOff = c.in + (a - c.start) * c.speed, len = (b - a) / speedMul;
       const vk = c.props.vol;
-      if (vk && vk.keys.length) for (let t = 0; t <= len + 0.02; t += 0.02) gain.gain.setValueAtTime(valueAt(c, "vol", a - c.start + t * speedMul) / 100, when + t);
-      else gain.gain.value = valueAt(c, "vol", 0) / 100;
+      const vol = lt => valueAt(c, "vol", lt) / 100 * (up ? up.fn(c.start + lt) : 1);
+      if ((vk && vk.keys.length) || (up && up.keys)) for (let t = 0; t <= len + 0.02; t += 0.02) gain.gain.setValueAtTime(vol(a - c.start + t * speedMul), when + t);
+      else gain.gain.value = vol(a - c.start);
       src.connect(gain).connect(ac.destination); src.start(Math.max(0, when), srcOff, len * c.speed * speedMul); any = true;
     }
   };
@@ -4475,7 +4571,9 @@ function pixelMotion(A, B, fr, L) {
   }
   ox.putImageData(id, 0, 0); return out;
 }
-const needsCache = c => c.type === "video" && (c.remap || c.speed > 4 || c.speed < 0.25 || c.sw.fb);
+const hardTime = c => c.remap || c.speed > 4 || c.speed < 0.25;
+// footage inside a compiled comp needs the same preview cache when the comp layer is the one being remapped
+const needsCache = c => c.type === "video" && (hardTime(c) || c.sw.fb || allLayers().some(o => o.type === "comp" && hardTime(o) && project.comps[o.comp] && project.comps[o.comp].layers.includes(c)));
 function neededFrames(c) {
   const set = new Set(), step = 1 / CACHE_FPS / 2;
   for (let t = 0; t <= c.dur; t += step) set.add(Math.round(srcTime(c, t) * CACHE_FPS));
@@ -4639,7 +4737,8 @@ function drawLayer(g2, c, local, W, H, depth = 0) {
   const layerAx = v("ax"), layerAy = v("ay");
   g2.translate(-layerAx, -layerAy);                   // anchor point: the pivot for scale and rotation
   if (sqFx) {
-    const mm = media[c.media], sw = mm && mm.w || W, sh = mm && mm.h || H;
+    const inside = c.type === "comp" && project.comps[c.comp] ? project.comps[c.comp].layers.filter(l => l.type === "video" || l.type === "image") : [];
+    const mm = media[c.media] || (inside.length === 1 ? media[inside[0].media] : null), sw = mm && mm.w || W, sh = mm && mm.h || H;
     const fit = Math.min(W / sw, H / sh), bw = sw * fit, bh = sh * fit;
     if (sqFx.lock >= 0.5) {
       // Freeze the clip's transformed rectangle before applying the pudding deformation.
@@ -4666,7 +4765,9 @@ function drawLayer(g2, c, local, W, H, depth = 0) {
     const cc = pool("comp" + (depth + 1)); cc.width = cv.width; cc.height = cv.height;
     const x2 = cc.getContext("2d"); x2.clearRect(0, 0, cc.width, cc.height);
     renderComp(x2, c.comp, srcTime(c, local), W, H, cv.width / W, depth + 1);
-    g2.drawImage(cc, -W / 2, -H / 2, W, H); return;
+    g2.drawImage(cc, -W / 2, -H / 2, W, H);
+    const cg = v("glow"); if (cg > 0) { g2.globalCompositeOperation = "lighter"; g2.globalAlpha *= cg / 160; g2.filter += ` blur(${12 + cg / 3}px)`; g2.drawImage(cc, -W / 2, -H / 2, W, H); }
+    return;
   }
   const m = media[c.media]; let src = c.type === "image" ? m && m.img : els[c.id];
   if (!m && (c.type === "video" || c.type === "image")) {   // footage is missing: draw the Z card at the size the footage had
@@ -4906,7 +5007,9 @@ Object.assign(CMD, {
   blend: a => { const list = pick(a); const m = String(a.mode || "normal"); if (!BLEND_NAMES[m]) throw new Error("Unknown blend mode " + m); setBlend(m, list); return m; },
   fit: a => frameClips("fit", !a.layer && !a.layers && !targets().length || !!a.all), fill: a => frameClips("fill", !a.layer && !a.layers && !targets().length || !!a.all)
 });
+CMD.timeStretch = a => { const list = pick(a), f = +a.factor; if (!isFinite(f) || Math.abs(f) < 0.01) throw new Error("factor must be a percentage, e.g. 200 (half speed) or -100 (reverse)"); atTime(a); commit(); for (const c of list) stretchLayer(c, f, a.hold || "start"); render(); return list.map(c => ({ id: c.id, start: c.start, dur: c.dur })); };
 const CMD_DOCS = {
+  timeStretch: ["{ layer, factor, hold?: start|current|end }", "After Effects Time Stretch: factor % of the current length reference (200 = twice as long, half speed; 50 = double speed; negative reverses)."],
   marker: ["{ time? }", "Add or remove a marker at the playhead."], detectBeats: ["{ layer?, strong? }", "Mark the beats of a clip's music."],
   adjustment: ["", "Add an adjustment layer; its effects change every layer below."], blend: ["{ layer, mode }", "Blend mode: normal, add, screen, multiply, overlay, soft-light, difference, linear-light, stencil-alpha …"],
   fit: ["{ layer? , all? }", "Resize clips around their anchor until the first edge touches the frame."], fill: ["{ layer?, all? }", "Resize clips until the frame is completely covered."],
