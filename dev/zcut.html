@@ -2893,11 +2893,14 @@ scrollEl.addEventListener("pointerdown", e => {          // middle-button drag p
 }, true);
 layersEl.addEventListener("scroll", () => { if (scrollLead === layersEl) scrollEl.scrollTop = layersEl.scrollTop; });   // swiping the layer names scrolls too
 const blade = $("#blade");
+// the playhead only follows the pointer while the button (or finger) is really held down on it
 blade.addEventListener("pointerdown", e => {
+  if (e.button !== 0) return;
   e.preventDefault(); blade.setPointerCapture(e.pointerId); if (playing) setPlaying(false);
-  const mv = ev => seek(snapMarker(timeAtX(ev.clientX)), false);
-  const up = () => { blade.removeEventListener("pointermove", mv); blade.removeEventListener("pointerup", up); };
-  blade.addEventListener("pointermove", mv); blade.addEventListener("pointerup", up);
+  const ends = ["pointerup", "pointercancel", "lostpointercapture"];
+  const up = () => { blade.removeEventListener("pointermove", mv); for (const t of ends) blade.removeEventListener(t, up); };
+  const mv = ev => { if (ev.pointerType === "mouse" && !(ev.buttons & 1)) return up(); seek(snapMarker(timeAtX(ev.clientX)), false); };
+  blade.addEventListener("pointermove", mv); for (const t of ends) blade.addEventListener(t, up);
 });
 
 // ---------- pointer on the timeline ----------
@@ -2908,6 +2911,7 @@ strip.addEventListener("pointerdown", e => {
   const wa = e.target.closest(".wa");
   if (wa) { const w = waRange(); g = { type: "wa", h: e.target.dataset.wah || "m", x0: e.clientX, a0: w.a, b0: w.b, moved: false }; strip.setPointerCapture(e.pointerId); e.preventDefault(); return; }
   if (e.target.closest(".ruler")) {
+    if (e.button !== 0) return;
     if (playing) setPlaying(false);
     seek(snapMarker(timeAtX(e.clientX)), false); g = { type: "ruler" }; strip.setPointerCapture(e.pointerId); e.preventDefault(); return;
   }
@@ -2951,6 +2955,7 @@ strip.addEventListener("pointerdown", e => {
 });
 strip.addEventListener("pointermove", e => {
   if (!g) return;
+  if (e.pointerType === "mouse" && !e.buttons) { clearTimeout(g.hold); g = null; dragging = false; $("#marq").style.display = "none"; return render(); }   // the release was missed: stop dragging
   if (g.type === "ruler") return seek(snapMarker(timeAtX(e.clientX)), false);
   if (g.type === "wa") {
     const dt = (e.clientX - g.x0) / pps, d = duration(), k = project.comps[cur], f = 1 / FPS; if (!g.moved && Math.abs(e.clientX - g.x0) < 3) return;
