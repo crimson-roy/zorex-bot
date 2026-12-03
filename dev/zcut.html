@@ -162,6 +162,21 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 .tsline{display:flex;align-items:center;gap:8px;font-size:13px;margin:6px 2px}
 .tshold{border:1px solid var(--line);border-radius:8px;margin:8px 0;padding:2px 10px 6px}.tshold legend{font-size:12px;color:var(--mute);padding:0 4px}
 .tsd .kvbox{max-height:94vh;overflow-y:auto}
+#eclist,.fxsh-body{container-type:inline-size;overflow-x:hidden}
+.ecname{display:flex;flex-wrap:wrap;align-items:center;gap:4px}.ecname>span{float:none!important;display:flex;flex-wrap:wrap;gap:4px;margin-left:auto}
+.ecbtn.ecwide{white-space:nowrap;border:1px solid var(--line)}
+.ecfx .echead{flex-wrap:wrap;justify-content:flex-end}.ecfx .echead b{flex:1 1 110px;min-width:0}
+.ecfx .ecrow>span:not(.ecnav){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ecfx .ecrow output{white-space:nowrap}
+@container (max-width:300px){
+.ecfx .echead b{flex-basis:calc(100% - 40px)}
+.ecfx .ecrow{grid-template-columns:22px minmax(0,1fr) auto}
+.ecfx .ecrow>span:not(.ecnav){grid-row:1;grid-column:2}
+.ecfx .ecrow output{grid-row:1;grid-column:3;text-align:right}
+.ecfx .ecrow .ecnav{grid-row:2;grid-column:2/-1;justify-self:start}
+.ecfx .ecrow input[type=range],.ecfx .ecrow input[type=color],.ecfx .ecrow .ecsel,.ecfx .ecrow .ecchk{grid-row:3;grid-column:1/-1}
+.ecblend{flex-wrap:wrap}.ecblend select{flex:1 1 100%}}
+.proj header{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}.proj header .ptab,.proj header .ib{flex:none}
 .kvd{position:fixed;inset:0;z-index:90;background:#0008;display:flex;align-items:center;justify-content:center;padding:16px}
 .kvbox{width:min(360px,100%);background:#262a31;border:1px solid #ffffff1f;border-radius:12px;box-shadow:0 18px 50px #000a;padding:14px 16px;color:#e7e9ee}
 .kvbox h3{margin:0 0 12px;font-size:14px;text-align:center;font-weight:700}
@@ -176,6 +191,7 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 .blade::after{content:"";position:absolute;top:0;bottom:0;left:6px;width:2px;background:var(--blade);box-shadow:0 0 0 1px #0006}
 .blade::before{content:"";position:absolute;top:0;left:1px;border:6px solid transparent;border-top:8px solid var(--blade)}
 .blade.off{display:none}
+.blade{pointer-events:none}.blade::before{pointer-events:auto;cursor:ew-resize;touch-action:none;height:30px;box-sizing:content-box}
 .ptab{height:26px;padding:0 6px;border-radius:6px;font-size:11.5px;color:var(--mute);font-weight:700}.ptab.on{color:var(--ink);box-shadow:inset 0 -2px 0 var(--blade);border-radius:0}
 .plist[hidden]{display:none !important}
 .fxsearch{width:100%;height:32px;margin:6px 0;padding:0 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font:600 13px Manrope,sans-serif}
@@ -1856,8 +1872,16 @@ async function addMedia(f, forcedId = null, keep = true) {
   return id;
 }
 // read the real frame rate (e.g. 27.987 fps) from the file; the first video sets the comp's rate, like "new comp from footage"
+// does a layer make any sound? Unknown footage counts as "yes" until it has been read.
+function silent(c, depth = 0) {
+  if (c.type === "audio") return false;
+  if (c.type === "video") return !!media[c.media] && media[c.media].hasAudio === false;
+  if (c.type === "comp") { const k = project.comps[c.comp]; return !!k && depth < 8 && k.layers.every(l => silent(l, depth + 1)); }
+  return true;
+}
 function detectFps(id) {
   demux(id).then(d => {
+    if (media[id] && d.hasAudio !== undefined) { media[id].hasAudio = d.hasAudio; if (!d.hasAudio && !playing) render(); }
     const S = d.samples; if (S.length < 2) return;
     let end = 0; for (const x of S) end = Math.max(end, x.ts + x.dur);
     const fps = +(S.length / end).toFixed(3); media[id].fps = fps;
@@ -2206,7 +2230,7 @@ function render() {
       <div class="h l" data-h="l"></div><div class="h r" data-h="r"></div></div></div>`;
     lp += `<div class="lrow${isSel || multi.has(c.id) ? " sel" : ""}" data-id="${c.id}"><button class="tw${c.open ? " open" : ""}${hasKeys ? "" : " nokeys"}" data-tw aria-label="Show properties"><svg class="i"><use href="#i-twirl"/></svg></button><span class="num">${i + 1}</span>
       <button class="sw eye${s.eye ? " on" : ""}" data-sw="eye" aria-label="Show or hide"><svg class="i"><use href="#i-${s.eye ? "eye" : "eyeoff"}"/></svg></button>
-      <button class="sw audio${s.audio !== false ? " on" : ""}" data-sw="audio" aria-label="Toggle audio" title="Toggle audio">♪</button>
+      <button class="sw audio${s.audio !== false ? " on" : ""}" data-sw="audio" aria-label="Toggle audio" title="Toggle audio"${silent(c) ? ` style="visibility:hidden"` : ""}>♪</button>
       <span class="nm">${esc(c.name)}</span>
       <button class="sw solo${s.solo ? " on" : ""}" data-sw="solo" aria-label="Solo"><svg class="i"><use href="#i-solo"/></svg></button>
       <button class="sw${s.lock ? " on" : ""}" data-sw="lock" aria-label="Lock"><svg class="i"><use href="#i-lock"/></svg></button>
@@ -2632,7 +2656,7 @@ function propsFor(c, group) {
   if (group === "time") return c.remap ? PROPS.remap : [];
   const all = [];                                      // "keys": everything this layer can animate
   if (c.type !== "audio") all.push(...PROPS.transform, ...(c.sw.td ? PROPS.three : []), ...PROPS.effects, ...fxProps(c));
-  if (isAV(c) || c.type === "comp") all.push(...PROPS.audio);
+  if (!silent(c)) all.push(...PROPS.audio);
   if (c.remap) all.push(...PROPS.remap);
   return all;
 }
@@ -2680,7 +2704,7 @@ function actions() {
       ["km:label", "fx", "Label ▸"], ["km:select", "select", "Select ▸"], ["|"],
       ["khold", "freeze", "Toggle Hold Keyframe", same("hold")], ["km:interp", "key", "Keyframe Interpolation ▸"], ["km:assist", "ramp", "Keyframe Assistant ▸"],
       ["kease", "ramp", "Easy Ease", same("ease")], ["keasein", "ramp", "Ease In", same("ein")], ["keaseout", "ramp", "Ease Out", same("eout")], ["|"],
-      ["flow", "ramp", "Floating ease", flow && flow.on ? "on" : ""], ["kcurves", "ramp", "Ease Presets"], ["graph", "ramp", "Graph Editor", graphOn ? "on" : ""], ["|"], ["kcopy", "copy", "Copy"], ["kpaste", "paste", "Paste"], ["kdel", "del", "Delete", "danger"]] };
+      ["flow", "ramp", "Floating ease", flow && flow.on ? "on" : ""], ["kcurves", "ramp", "Ease Presets"], ["graph", "ramp", "Graph Editor", graphOn ? "on" : ""], ["|"], ["kcopy", "copy", "Copy"], ["kpaste", "paste", "Paste"], ...(keyClipboard && keyClipboard.some(k => k.k === "remap") ? [["kpasterel", "paste", "Paste remap (relative)"]] : []), ["kdel", "del", "Delete", "danger"]] };
   }
   const SEP = ["|"], TRIMS = [["gostart", "gostart", "Go to start"], ["goend", "goend", "Go to end"], SEP, ["movein", "movein", "Start here"], ["moveout", "moveout", "End here"], ["cutin", "cutin", "Cut start"], ["cutout", "cutout", "Cut end"]];
   if (multi.size) return { label: multi.size + " layers", list: [["back", "back", "Done", "back"], SEL, SEP, ["compile", "compile", "Compile"], ["tstretch", "speed", "Time Stretch"], SEP, ...TRIMS, SEP, ["duplicate", "dup", "Duplicate"], ["copy", "copy", "Copy"], ["delete", "del", "Delete", "danger"], SEP, ["reveal", "reveal", "Reveal"]] };
@@ -2689,8 +2713,9 @@ function actions() {
     if (c.type === "comp") list.push(["opencomp", "open", "Open comp"]);
     if (selKeys.size) list.push(["kfocus", "key", selKeys.size + " key" + (selKeys.size > 1 ? "s" : "") + " held", "on"]);
     if (keyClipboard) list.push(["kpaste", "paste", "Paste keys"]);
+    if (keyClipboard && keyClipboard.some(k => k.k === "remap") && isMedia(c)) list.push(["kpasterel", "paste", "Paste remap (relative)"]);
     if (fxClipboard) list.push(["fxpaste", "paste", "Paste effects"]);
-    list.push(["flow", "ramp", "Floating ease", flow && flow.on ? "on" : ""], ["markers", "key", "Beats / markers"]);
+    list.push(["flow", "ramp", "Floating ease", flow && flow.on ? "on" : ""], ...(silent(c) ? [] : [["markers", "key", "Beats / markers"]]));
     if (c.type !== "audio") list.push(["blend", "fx", "Mode: " + (BLEND_NAMES[c.blend || "normal"] || "Normal"), c.blend ? "on" : ""]);
     if (canFrame(c)) list.push(["fitclip", "transform", "Fit to frame"], ["fillclip", "transform", "Fill frame"]);
     if (c.type !== "audio") list.push(["frame", "transform", "Move / resize", frm ? "on" : ""]);
@@ -2699,7 +2724,7 @@ function actions() {
     list.push(["m:keys", "key", "Keyframe"], SEP, ["compile", "compile", "Compile"], SEP, ["split", "split", "Split"], ...TRIMS, SEP, ["duplicate", "dup", "Duplicate"], ["copy", "copy", "Copy"], ["paste", "paste", "Paste"], ["delete", "del", "Delete", "danger"], SEP);
     if (isMedia(c)) list.push(["m:time", "remap", "Time", c.remap ? "on" : ""], ["m:speed", "speed", "Speed"]);
     list.push(["tstretch", "speed", "Time Stretch"]);
-    if (isAV(c) || c.type === "comp") list.push(["m:audio", "vol", "Volume"]);
+    if (!silent(c)) list.push(["m:audio", "vol", "Volume"]);
     if (isMedia(c)) list.push(SEP);
     if (c.type === "text") list.push(["text", "edit", "Edit text"]);
     if (c.type !== "audio") list.push(["m:transform", "transform", "Transform"], ["m:effects", "fx", "Effects"], ["mb", "mb", "Motion blur", s.mb ? "on" : ""], ...(c.type === "adjust" && !s.td ? [] : [["td", "3d", "3D layer", s.td ? "on" : ""]]), SEP);
@@ -2853,14 +2878,21 @@ function run(act) {
 }
 function keyAction(act) {
   const entries = [...selKeys].map(([q, r]) => ({ q, r, c: findClip(r.id) })).filter(e => e.c && e.c.props[e.r.k] && e.c.props[e.r.k].keys.includes(e.q));
-  if (act === "kpaste") {
+  if (act === "kpaste" || act === "kpasterel") {
+    const relative = act === "kpasterel";
     if (!keyClipboard) return toast("Copy keyframes first");
     let list = targets(); if (!list.length && entries[0]) list = [entries[0].c];
     if (!list.length) return toast("Select a layer to paste into");
     commit(); selKeys.clear();
     for (const c of list) {
       const madeFx = {};
+      const ramp = relative ? keyClipboard.filter(k => k.k === "remap").sort((a, b) => a.dt - b.dt) : [];
+      if (ramp.length) {
+        const res = putRemapShape(c, ramp.map(k => { const meta = { ease: k.ease || "linear" }; for (const f of ["ei", "eo", "curve"]) if (k[f] !== undefined) meta[f] = Array.isArray(k[f]) ? k[f].slice() : k[f]; return [k.dt - ramp[0].dt, k.v - ramp[0].v, meta]; }), T + ramp[0].dt - c.start);
+        if (res) { for (const q of res.made) selKeys.set(q, { id: c.id, k: "remap" }); if (res.clipped) toast("This clip is shorter than the ramp, so part of it was cut off"); }
+      }
       for (const k of keyClipboard) {
+        if (relative && k.k === "remap") continue;
         let key = k.k;
         if (k.fx) {                                       // an effect setting: use the same effect on the target, or add it
           let inst = (c.fx || []).find(i => i.id === k.fx.id) || madeFx[k.fx.id] || (c.fx || []).find(i => i.type === k.fx.type);
@@ -3662,8 +3694,8 @@ function findBeats(buf, from, to, strong) {
   return out;
 }
 async function detectBeats(strong) {
-  const pickd = sel() && isAV(sel()) ? sel() : null;
-  const pool2 = L().filter(c => isAV(c) && c.sw.audio !== false && media[c.media]);
+  const pickd = sel() && isAV(sel()) && !silent(sel()) ? sel() : null;
+  const pool2 = L().filter(c => isAV(c) && !silent(c) && c.sw.audio !== false && media[c.media]);
   const c = pickd || pool2.filter(c => c.type === "audio").sort((a, b) => b.dur - a.dur)[0] || pool2.sort((a, b) => b.dur - a.dur)[0];
   if (!c) return toast("Add a clip with music first");
   if (c.remap || c.freeze !== undefined) return toast("Beat finding needs a clip without Time Remap");
@@ -3801,7 +3833,7 @@ const sizes = loadStore("zcut-sizes", {});
 function applySizes() {
   const app = $("#app"), set = (n, v) => v ? app.style.setProperty(n, v + "px") : app.style.removeProperty(n);
   set("--tlh", sizes.timeline && clamp(sizes.timeline, 90, Math.max(120, innerHeight - 320)));
-  set("--projw", sizes.project && clamp(sizes.project, 200, Math.max(220, innerWidth * 0.45)));
+  set("--projw", sizes.project && clamp(sizes.project, 230, Math.max(250, innerWidth * 0.45)));
   set("--lw", sizes.layers && clamp(sizes.layers, 112, Math.max(130, innerWidth * 0.6)));
   app.classList.toggle("slim", !!sizes.layers && innerWidth >= 760 && sizes.layers < 236);   // narrow layer column: keep eye, sound and name
 }
@@ -3877,6 +3909,7 @@ function applyPreset(c, name) {
     for (const [k, list] of Object.entries(f.keys || {})) if (PDEF[fxKey(inst, k)]) putKeys(c, fxKey(inst, k), list, t0);
   }
   for (const [k, e] of Object.entries(pr.anim || {})) { if (!PDEF[k]) continue; if (e.v !== undefined) prop(c, k).v = e.v; if (e.keys) putKeys(c, k, e.keys, t0); }
+  if (pr.remap) { const res = putRemapShape(c, pr.remap.map(([t, v, m]) => [t, v, keyMeta(m)]), t0); if (!res) toast("The Time Remap part only works on video, audio and comp layers"); else if (res.clipped) toast("This clip is shorter than the saved ramp, so part of it was cut off"); }
   if (!c.open && Object.keys(pr.anim || {}).length) c.open = 1;
   return true;
 }
@@ -3886,19 +3919,34 @@ function applyPresetToSelection(name) {
   toast(`“${name}” applied at ${timecode(T)}`);
 }
 // build a preset from a layer: its effects (values + keyframes) and its animation, timed from the first keyframe
-function presetFromLayer(c, withFx, withAnim) {
+// Time Remap values are moments in one clip's footage. To reuse a ramp, only its shape is carried: how far each key is from
+// the first one. On the target it starts from whatever footage time that clip shows there.
+function putRemapShape(c, list, at) {                    // list: [seconds after `at`, source seconds after the first key, easing]
+  if (!isMedia(c) || !list.length || srcDur(c) <= 0) return null;
+  const max = Math.max(0, srcDur(c) - 0.001), lo = Math.min(...list.map(k => k[1])), hi = Math.max(...list.map(k => k[1]));
+  let base = srcTime(c, clamp(at, 0, c.dur)); base = hi - lo <= max ? clamp(base, -lo, max - hi) : -lo;   // slide it so the whole shape stays inside the footage
+  if (!c.remap) enableRemap(c);
+  const p = prop(c, "remap"), end = at + Math.max(...list.map(k => k[0])), made = [];
+  p.keys = p.keys.filter(q => q.t < at - 0.01 || q.t > end + 0.01);
+  for (const [dt, dv, meta] of list) { const t = +clamp(at + dt, 0, c.dur).toFixed(4); p.keys = p.keys.filter(q => !near(q.t, t)); const q = { t, v: +clamp(base + dv, 0, max).toFixed(4), ease: "linear", ...meta }; p.keys.push(q); made.push(q); }
+  p.keys.sort((a, b) => a.t - b.t); c.remap = true; if (!c.open) c.open = 1;
+  return { made, clipped: hi - lo > max || end > c.dur + 0.01 };
+}
+function presetFromLayer(c, withFx, withAnim, withRemap) {
   const meta = q => { const m = {}; if (q.ease && q.ease !== "linear") m.ease = q.ease; if (q.ei) m.ei = q.ei; if (q.eo) m.eo = q.eo; if (q.curve) m.curve = q.curve; return m; };
-  const keyed = [...(withFx ? fxProps(c) : []), ...(withAnim ? ALL_PROPS : [])].map(p => c.props[p[0]]).filter(p => p && p.keys.length);
+  const ramp = withRemap && c.remap && c.props.remap && c.props.remap.keys.length > 1 ? c.props.remap.keys : null;
+  const keyed = [...(withFx ? fxProps(c) : []), ...(withAnim ? ALL_PROPS.filter(p => p[0] !== "remap") : [])].map(p => c.props[p[0]]).filter(p => p && p.keys.length).concat(ramp ? [{ keys: ramp }] : []);
   const t0 = keyed.length ? Math.min(...keyed.map(p => p.keys[0].t)) : 0, out = {};
   if (withFx && (c.fx || []).length) out.fx = c.fx.map(inst => { const e = { type: inst.type }; if (!inst.on) e.on = false; if (inst.col) e.col = { ...inst.col }; for (const p of FX[inst.type].p) { const pp = c.props[fxKey(inst, p[0])]; if (!pp) continue; if (pp.keys.length) (e.keys ||= {})[p[0]] = pp.keys.map(q => [+(q.t - t0).toFixed(4), q.v, meta(q)]); else if (pp.v !== p[4]) (e.v ||= {})[p[0]] = pp.v; } return e; });
   if (withAnim) for (const p of ALL_PROPS) { const pp = c.props[p[0]]; if (!pp || p[0] === "remap") continue; if (pp.keys.length) (out.anim ||= {})[p[0]] = { keys: pp.keys.map(q => [+(q.t - t0).toFixed(4), q.v, meta(q)]) }; else if (pp.v !== p[4]) (out.anim ||= {})[p[0]] = { v: pp.v }; }
+  if (ramp) out.remap = ramp.map(q => [+(q.t - t0).toFixed(4), +(q.v - ramp[0].v).toFixed(4), meta(q)]);
   return out;
 }
 function openSavePreset() {
   const c = sel(); sheetKind = "savepreset";
   sheet.innerHTML = `<header><h3>Save as preset</h3><button class="ib" data-close aria-label="Close"><svg class="i"><use href="#i-x"/></svg></button></header>
     <div class="field"><label for="prn">Preset name</label><input id="prn" type="text" value="${esc(c.name)} look"></div>
-    <div class="chips"><button class="chip on" data-prin="fx">Effects (${(c.fx || []).length})</button><button class="chip on" data-prin="anim">Animation (keyframes)</button></div>
+    <div class="chips"><button class="chip on" data-prin="fx">Effects (${(c.fx || []).length})</button><button class="chip on" data-prin="anim">Animation (keyframes)</button>${c.remap ? `<button class="chip on" data-prin="remap">Time Remap (ramp shape)</button>` : ""}</div>
     <div class="chips"><button class="btn main" data-prsave>Save preset</button></div>
     <p class="note">Saved on this device. Find it in Effects → Animation Presets (search works). Keyframes start from the playhead when you apply it.</p>`;
   sheet.classList.add("on");
@@ -4089,11 +4137,11 @@ function demux(mediaId) {
         const trak = f.getTrackById(track.id); let description;
         for (const e of trak.mdia.minf.stbl.stsd.entries) { const box = e.avcC || e.hvcC || e.vpcC || e.av1C; if (box) { const ds = new DataStream(undefined, 0, DataStream.BIG_ENDIAN); box.write(ds); description = new Uint8Array(ds.buffer, 8); break; } }
         const t0 = Math.min(...samples.map(x => x.cts)) / track.timescale;
-        res({ config: { codec: track.codec, codedWidth: track.video.width, codedHeight: track.video.height, description },
+        res({ hasAudio: sound, config: { codec: track.codec, codedWidth: track.video.width, codedHeight: track.video.height, description },
           samples: samples.map(x => ({ ts: x.cts / x.timescale - t0, dur: x.duration / x.timescale, key: x.is_sync, data: x.data })) });
       };
       f.onError = e => rej(new Error(String(e)));
-      f.onReady = info => { track = info.videoTracks[0]; if (!track) return rej(new Error("no video track")); f.setExtractionOptions(track.id, null, { nbSamples: 1e9 }); f.start(); };
+      let sound; f.onReady = info => { sound = info.audioTracks.length > 0; track = info.videoTracks[0]; if (!track) return rej(new Error("no video track")); f.setExtractionOptions(track.id, null, { nbSamples: 1e9 }); f.start(); };
       f.onSamples = (id, user, list) => { samples.push(...list); if (samples.length >= track.nb_samples) finish(); };
       f.appendBuffer(buf); f.flush();
       setTimeout(() => samples.length ? finish() : rej(new Error("could not read the file")), 4000);
@@ -4316,6 +4364,7 @@ async function decodeAudio(m, ac) {
   if (m.id in audioBuffers) return audioBuffers[m.id];
   try { const buf = await (await fetch(m.url)).arrayBuffer(); audioBuffers[m.id] = await ac.decodeAudioData(buf); }
   catch { audioBuffers[m.id] = null; }               // the file has no audio track
+  if (audioBuffers[m.id]) m.hasAudio = true; else if (m.hasAudio === undefined) { m.hasAudio = false; if (!playing && !exporting) setTimeout(render, 0); }
   return audioBuffers[m.id];
 }
 // mix every audio and video layer's sound (nested comps, speed and volume keyframes included)
@@ -4537,7 +4586,7 @@ sheet.addEventListener("click", e => {
   if (sheetKind === "savepreset") {
     if (e.target.closest("[data-close]")) return closeSheet();
     const ch = e.target.closest("[data-prin]"); if (ch) return ch.classList.toggle("on");
-    if (e.target.closest("[data-prsave]")) { const c = sel(), n = $("#prn").value.trim(); if (!c || !n) return toast("Type a name first"); const pr = presetFromLayer(c, sheet.querySelector('[data-prin="fx"]').classList.contains("on"), sheet.querySelector('[data-prin="anim"]').classList.contains("on")); if (!pr.fx && !pr.anim) return toast("This layer has no effects or animation to save"); const u = loadStore("zcut-presets", {}); u[n] = pr; if (!saveStore("zcut-presets", u)) return toast("This browser won't let the page save"); delete $("#fxlist").dataset.built; closeSheet(); render(); toast(`Preset “${n}” saved`); }
+    if (e.target.closest("[data-prsave]")) { const c = sel(), n = $("#prn").value.trim(); if (!c || !n) return toast("Type a name first"); const pr = presetFromLayer(c, sheet.querySelector('[data-prin="fx"]').classList.contains("on"), sheet.querySelector('[data-prin="anim"]').classList.contains("on"), !!sheet.querySelector('[data-prin="remap"].on')); if (!pr.fx && !pr.anim && !pr.remap) return toast("This layer has no effects or animation to save"); const u = loadStore("zcut-presets", {}); u[n] = pr; if (!saveStore("zcut-presets", u)) return toast("This browser won't let the page save"); delete $("#fxlist").dataset.built; closeSheet(); render(); toast(`Preset “${n}” saved`); }
     return;
   }
   if (sheetKind === "scripts") return scriptsClick(e);
@@ -5033,7 +5082,7 @@ const CMD = {
   removeEffect: a => { const [c] = pick(a); const inst = (c.fx || []).find(i => i.id === a.effect || i.type === a.effect); if (!inst) throw new Error("No such effect on this layer"); effectOp(c, "del", inst.id); },
   applyCurve: a => { const [c] = pick(a); const curve = Array.isArray(a.curve) ? a.curve : allCurves()[a.curve || a.preset]; if (!curve) throw new Error("Curves: " + Object.keys(allCurves()).join(", ")); selKeys.clear(); const ks = (c.props[a.prop] || { keys: [] }).keys; for (const q of ks) if (a.time === undefined || near(c.start + q.t, parseTime(a.time))) selKeys.set(q, { id: c.id, k: a.prop }); if (selKeys.size === ks.length) selKeys.delete(ks[ks.length - 1]); return applyCurve(curve, true); },
   applyPreset: a => { const list = pick(a); if (!list.length) throw new Error("Select a layer or pass layer"); if (!allPresets()[a.preset]) throw new Error("Presets: " + Object.keys(allPresets()).join(", ")); commit(); for (const c of list) applyPreset(c, a.preset); render(); return true; },
-  savePreset: a => { const [c] = pick(a); const pr = presetFromLayer(c, a.effects !== false, a.animation !== false); const u = loadStore("zcut-presets", {}); u[a.name] = pr; saveStore("zcut-presets", u); delete $("#fxlist").dataset.built; render(); return a.name; },
+  savePreset: a => { const [c] = pick(a); const pr = presetFromLayer(c, a.effects !== false, a.animation !== false, a.remap !== false); const u = loadStore("zcut-presets", {}); u[a.name] = pr; saveStore("zcut-presets", u); delete $("#fxlist").dataset.built; render(); return a.name; },
   frameBlend: a => { const [c] = pick(a); commit(); c.sw.fb = a.on === false || a.mode === "off" ? 0 : a.mode === "pixel" || a.mode === "pixelMotion" ? 2 : 1; render(); return c.sw.fb; },
   compSettings: a => { const k = project.comps[a.comp || cur]; commit(); for (const f of ["name", "w", "h", "fps", "bg"]) if (a[f] !== undefined) k[f] = a[f]; if (a.duration !== undefined) k.dur = a.duration ? parseTime(a.duration) : 0; setCanvas(); syncAspect(); render(); return { name: k.name, w: k.w, h: k.h, fps: k.fps, duration: compDur(k.id) }; },
   compile: a => compile(a.layers || (a.layer ? [a.layer] : null), a.mode, a.name),
