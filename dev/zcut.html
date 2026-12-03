@@ -4001,7 +4001,7 @@ function openCompileSheet() {
   sheetKind = "compile";
   sheet.innerHTML = `<header><h3>Compile ${list.length} layer${list.length > 1 ? "s" : ""}</h3><button class="ib" data-close aria-label="Close"><svg class="i"><use href="#i-x"/></svg></button></header>
     <div class="field"><label for="cname">New comp name</label><input id="cname" type="text" value="Comp ${project.n + 1}"></div>
-    ${one ? `<div class="chips"><button class="chip on" data-cmode="keep">Keep effects and keyframes on this layer</button><button class="chip" data-cmode="move">Move everything into the new comp</button></div>` : `<p class="note">All selected layers, with their effects and keyframes, move into the new comp. A single comp layer takes their place.</p>`}
+    ${one ? `<div class="chips"><button class="chip on" data-cmode="keep">Keep effects and timing on this layer</button><button class="chip" data-cmode="move">Move everything into the new comp</button></div><p class="note">Zoom, position and rotation always go inside the new comp, so its edges stay at the frame.</p>` : `<p class="note">All selected layers, with their effects and keyframes, move into the new comp. A single comp layer takes their place.</p>`}
     <div class="chips"><button class="btn main" data-compile>Compile</button></div>`;
   sheet.classList.add("on");
 }
@@ -4009,19 +4009,32 @@ function compile(ids, mode = "move", name) {
   const list = (ids ? ids.map(findClip) : targets()).filter(Boolean).sort((a, b) => L().indexOf(a) - L().indexOf(b));
   if (!list.length) return null;
   commit();
-  const keep = mode === "keep" && list.length === 1, t0 = Math.min(...list.map(c => c.start)), t1 = Math.max(...list.map(c => c.start + c.dur));
+  let keep = mode === "keep" && list.length === 1;
+  const t0 = Math.min(...list.map(c => c.start)), t1 = Math.max(...list.map(c => c.start + c.dur));
   const id = "c" + uid(); project.n++;
   const copyOf = o => JSON.parse(JSON.stringify(o)), src = list[0];
-  // "keep" (After Effects "leave all attributes"): the new comp holds the plain footage, full length;
-  // trim, speed, Time Remap, freeze, effects and keyframes all stay on the comp layer that replaces it.
+  // Zoom, position and rotation always go inside the new comp: the comp has its own edges (the frame), and the clip
+  // zooms past them inside it. The comp layer only moves or scales if the user animates the comp layer itself.
+  const placed = !keep ? [] : [...PROPS.transform, ...PROPS.three].map(p => p[0]).filter(k => { const p = src.props[k]; return k !== "opacity" && p && (p.keys.length || p.v !== DEF[k]); });
+  const shaped = placed.length ? (src.fx || []).filter(i => i.type === "squish" || i.type === "velstretch") : [];   // these bend the placed clip, so they travel with it
+  const retimed = !!(src.remap || src.freeze !== undefined);
+  // keyframes can follow the footage inside only when time runs evenly; otherwise the whole layer moves in, so nothing drifts
+  const allIn = keep && isMedia(src) && ((retimed && (shaped.length || placed.some(k => src.props[k].keys.length))) || (shaped.length && src.speed !== 1));
+  if (allIn) keep = false;
+  // "keep": the new comp holds the footage, full length; trim, speed, Time Remap, freeze, colour and other effects stay on the comp layer.
   const media0 = keep && isMedia(src) && srcDur(src) > 0, full = keep ? (media0 ? srcDur(src) : src.dur) : t1 - t0;
   const needsFootage = i => i.type === "zobjectmatte" || i.type === "zselectobject";       // these read the footage itself, so they stay with it
+  const goesIn = i => needsFootage(i) || shaped.includes(i);
+  const inTime = t => +((media0 ? src.in : 0) + t * (media0 && !retimed ? src.speed : 1)).toFixed(4);   // layer time to footage time
+  const carry = p => { const q = copyOf(p); if (!retimed) for (const k of q.keys) k.t = inTime(k.t); return q; };
   const inner = list.map(c => {
     const d = copyOf(c);
     if (!keep) { d.start -= t0; return d; }
-    d.start = 0; d.in = 0; d.speed = 1; d.dur = full; d.props = {}; d.fx = (c.fx || []).filter(needsFootage).map(copyOf);
-    for (const i of d.fx) for (const p of FX[i.type].p) { const k = fxKey(i, p[0]); if (c.props[k]) d.props[k] = copyOf(c.props[k]); }
-    d.sw = { eye: true, audio: true, solo: false, lock: false, mb: false, td: false, ...(c.sw.fb ? { fb: c.sw.fb } : {}) };
+    d.start = 0; d.in = 0; d.speed = 1; d.dur = full; d.props = {}; d.fx = (c.fx || []).filter(goesIn).map(copyOf);
+    for (const i of d.fx) for (const p of FX[i.type].p) { const k = fxKey(i, p[0]); if (c.props[k]) d.props[k] = carry(c.props[k]); }
+    for (const k of placed) d.props[k] = carry(c.props[k]);
+    d.sw = { eye: true, audio: true, solo: false, lock: false, mb: !!(placed.length && c.sw.mb), td: !!(placed.length && c.sw.td), ...(c.sw.fb ? { fb: c.sw.fb } : {}) };
+    if (placed.some(k => d.props[k].keys.length)) d.open = 1;
     d.remap = false; delete d.freeze; delete d.blend; delete d.stretch;
     return d;
   });
@@ -4030,8 +4043,9 @@ function compile(ids, mode = "move", name) {
   const layer = newLayer({ type: "comp", comp: id, name: project.comps[id].name, start: t0, dur: t1 - t0, in: 0 });
   if (keep) {
     layer.in = media0 ? src.in : 0; layer.speed = media0 ? src.speed : 1; layer.dur = src.dur;
-    layer.props = copyOf(src.props); layer.fx = copyOf((src.fx || []).filter(i => !needsFootage(i))); for (const i of (src.fx || []).filter(needsFootage)) for (const p of FX[i.type].p) delete layer.props[fxKey(i, p[0])];
-    layer.sw = { ...src.sw }; delete layer.sw.fb;
+    layer.props = copyOf(src.props); layer.fx = copyOf((src.fx || []).filter(i => !goesIn(i))); for (const i of (src.fx || []).filter(goesIn)) for (const p of FX[i.type].p) delete layer.props[fxKey(i, p[0])];
+    for (const k of placed) delete layer.props[k];
+    layer.sw = { ...src.sw }; delete layer.sw.fb; if (placed.length) { layer.sw.td = false; layer.sw.mb = false; }
     for (const k of ["remap", "freeze", "blend", "stretch", "open", "show"]) if (src[k] !== undefined) layer[k] = copyOf(src[k]);
     registerFx(layer);
   }
@@ -4040,7 +4054,7 @@ function compile(ids, mode = "move", name) {
   for (const c of list) L().splice(L().indexOf(c), 1);
   L().splice(at, 0, layer);
   selected = layer.id; multi.clear(); selKeys.clear(); selectMode = false; closeSheet(); render();
-  toast(`Compiled into "${layer.name}". Double-click it (or Open comp) to edit inside.`);
+  toast(allIn ? `Compiled into "${layer.name}". The animation and timing moved inside together, so they stay in step.` : placed.length ? `Compiled into "${layer.name}". Zoom and position are inside it; the comp keeps its own edges.` : `Compiled into "${layer.name}". Double-click it (or Open comp) to edit inside.`);
   return id;
 }
 function openComp(id) {
