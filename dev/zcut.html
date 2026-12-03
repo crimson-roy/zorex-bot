@@ -694,6 +694,8 @@ selKeys.set = (q, r) => { keyFocus = true; return Map.prototype.set.call(selKeys
 const keysActive = () => keyFocus && selKeys.size > 0;
 let flow = null;                    // the floating ease panel
 let playScale = 1, slowFrames = 0, lastDrawn = -1, lastUi = 0, lastClock = -1;   // playback smoothness
+let woke = 0, lastPaint = 0, lastSweep = 0;                                          // paused redraws and memory housekeeping
+function wake() { woke = performance.now(); }
 const media = {}, els = {};
 let T = 0, playing = false, pps = 60, selected = null, multi = new Set(), reveal = 0, clipboard = null, keyClipboard = null, sheetKind = null;
 let undoStack = [], redoStack = [], dragging = false;
@@ -909,6 +911,21 @@ function warp(cnv, map, wrap) {
   x.putImageData(out, 0, 0);
 }
 const centerOf = (cnv, v, f) => [cnv.width / 2 + (v.cx || 0) * f, cnv.height / 2 + (v.cy || 0) * f];
+// Ripple: rings that travel out (or in), an optional pull that draws the whole picture into the centre, and a smear along the rings
+function fxRipple(cnv, v, f, c, l) {
+  const w = cnv.width, h = cnv.height; if (!w || !h) return;
+  const [cx, cy] = centerOf(cnv, v, f), R = Math.hypot(w, h) / 2 * v.radius / 100, A = v.amp * f, K = 2 * Math.PI / (v.len * f), ph = (l * v.speed * v.dir / 100 + v.travel) * 2 * Math.PI, P = v.pull / 100 * 1.5;
+  const back = (p, n) => { const m = 2 * (n - 1); p = ((p % m) + m) % m; return p > n - 1 ? m - p : p; };   // past an edge: mirror, so no black corners
+  if (A || P) warp(cnv, (x, y, o) => {
+    const dx = x - cx, dy = y - cy, r = Math.hypot(dx, dy) || 1, fall = Math.max(0, 1 - r / R), s = A * Math.sin(r * K - ph) * fall, z = Math.max(0.1, 1 + P * Math.max(0, 1 - r / (R * 1.6)));
+    o[0] = cx + dx * z + dx / r * s; o[1] = cy + dy * z + dy / r * s;
+    if (P) { o[0] = back(o[0], w); o[1] = back(o[1], h); }
+  });
+  if (v.ring > 0) {
+    const t = tmpCopy(cnv, "ripS"), N = 12, arc = v.ring / 100 * 0.28;
+    withCtx(cnv, x => { for (let i = 1; i < N; i++) { x.globalAlpha = 1 / (i + 1); x.setTransform(1, 0, 0, 1, 0, 0); x.translate(cx, cy); x.rotate((i / (N - 1) - 0.5) * arc); x.translate(-cx, -cy); x.drawImage(t, 0, 0); } });
+  }
+}
 const lumaOf = (d, i) => d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114;
 function lutRGB(cnv, fn) { const lut = new Uint8ClampedArray(256); for (let i = 0; i < 256; i++) lut[i] = fn(i / 255) * 255; pixels(cnv, d => { for (let i = 0; i < d.length; i += 4) { d[i] = lut[d[i]]; d[i + 1] = lut[d[i + 1]]; d[i + 2] = lut[d[i + 2]]; } }); }
 function solidCopy(src, col, key) { const t = pool(key); t.width = src.width; t.height = src.height; const x = t.getContext("2d"); x.globalCompositeOperation = "source-over"; x.clearRect(0, 0, t.width, t.height); x.drawImage(src, 0, 0); x.globalCompositeOperation = "source-in"; x.fillStyle = col; x.fillRect(0, 0, t.width, t.height); x.globalCompositeOperation = "source-over"; return t; }
@@ -949,7 +966,7 @@ Object.assign(FX, {
   twirl: { name: "Twirl", cat: "Distort", p: [["angle", "Angle", -1080, 1080, 180, "°"], ["radius", "Twirl Radius", 1, 100, 40, "%"], ["cx", "Center X", -1080, 1080, 0, "px"], ["cy", "Center Y", -1920, 1920, 0, "px"]], post: (cnv, v, f) => { const [cx, cy] = centerOf(cnv, v, f), R = Math.min(cnv.width, cnv.height) * v.radius / 100, A = v.angle * Math.PI / 180; warp(cnv, (x, y, o) => { const dx = x - cx, dy = y - cy, r = Math.hypot(dx, dy); if (r >= R) { o[0] = x; o[1] = y; return; } const a = A * (1 - r / R) ** 2, s = Math.sin(a), co = Math.cos(a); o[0] = cx + dx * co - dy * s; o[1] = cy + dx * s + dy * co; }); } },
   bulge: { name: "Bulge / Pinch", cat: "Distort", p: [["amount", "Bulge Height", -100, 100, 50, ""], ["radius", "Radius", 1, 100, 30, "%"], ["cx", "Center X", -1080, 1080, 0, "px"], ["cy", "Center Y", -1920, 1920, 0, "px"]], post: (cnv, v, f) => { const [cx, cy] = centerOf(cnv, v, f), R = Math.min(cnv.width, cnv.height) * v.radius / 100, k = v.amount / 100; warp(cnv, (x, y, o) => { const dx = x - cx, dy = y - cy, r = Math.hypot(dx, dy); if (r >= R || !r) { o[0] = x; o[1] = y; return; } const n = r / R, m = k > 0 ? n ** (1 + k) / n : n ** (1 / (1 - k)) / n; o[0] = cx + dx * m; o[1] = cy + dy * m; }); } },
   wavewarp: { name: "Wave Warp", cat: "Distort", p: [["amp", "Wave Height", 0, 200, 20, "px"], ["len", "Wave Width", 4, 800, 120, "px"], ["dir", "Direction", 0, 360, 90, "°"], ["speed", "Wave Speed", -10, 10, 1, "/s"]], post: (cnv, v, f, c, l) => { const a = v.dir * Math.PI / 180, dx = Math.sin(a), dy = -Math.cos(a), A = v.amp * f, K = 2 * Math.PI / (v.len * f), ph = l * v.speed * 2 * Math.PI; warp(cnv, (x, y, o) => { const s = A * Math.sin((x * dx + y * dy) * K - ph); o[0] = x - dy * s; o[1] = y + dx * s; }); } },
-  ripple: { name: "Ripple", cat: "Distort", p: [["amp", "Amplitude", 0, 100, 12, "px"], ["len", "Wavelength", 4, 400, 60, "px"], ["speed", "Speed", -10, 10, 2, "/s"], ["radius", "Radius", 1, 100, 70, "%"], ["cx", "Center X", -1080, 1080, 0, "px"], ["cy", "Center Y", -1920, 1920, 0, "px"]], post: (cnv, v, f, c, l) => { const [cx, cy] = centerOf(cnv, v, f), R = Math.hypot(cnv.width, cnv.height) / 2 * v.radius / 100, A = v.amp * f, K = 2 * Math.PI / (v.len * f), ph = l * v.speed * 2 * Math.PI; warp(cnv, (x, y, o) => { const dx = x - cx, dy = y - cy, r = Math.hypot(dx, dy) || 1, fall = Math.max(0, 1 - r / R), s = A * Math.sin(r * K - ph) * fall; o[0] = x + dx / r * s; o[1] = y + dy / r * s; }); } },
+  ripple: { name: "Ripple", cat: "Distort", p: [["amp", "Amplitude", 0, 100, 12, "px"], ["len", "Wavelength", 4, 400, 60, "px"], ["speed", "Speed", -10, 10, 2, "/s"], ["radius", "Radius", 1, 100, 70, "%"], ["cx", "Center X", -1080, 1080, 0, "px"], ["cy", "Center Y", -1920, 1920, 0, "px"], ["dir", "Direction (− inward, + outward)", -100, 100, 100, "%"], ["travel", "Wave Travel", -20, 20, 0, ""], ["pull", "Inward Pull", -100, 100, 0, "%"], ["ring", "Ring Blur", 0, 100, 0, "%"]], post: fxRipple },
   turbulent: { name: "Turbulent Displace", cat: "Distort", p: [["amount", "Amount", 0, 300, 40, "px"], ["size", "Size", 4, 600, 120, "px"], ["evo", "Evolution Speed", 0, 10, 1, "/s"]], post: (cnv, v, f, c, l) => { const A = v.amount * f, S = v.size * f, e = l * v.evo; warp(cnv, (x, y, o) => { o[0] = x + (vnoise(x / S + e, y / S, 1) - 0.5) * 2 * A; o[1] = y + (vnoise(x / S, y / S + e, 2) - 0.5) * 2 * A; }); } },
   lens: { name: "Lens Distortion", cat: "Distort", p: [["curv", "Curvature", -100, 100, 30, ""], ["zoom", "Zoom", 50, 200, 100, "%"]], post: (cnv, v) => { const cx = cnv.width / 2, cy = cnv.height / 2, R = Math.hypot(cx, cy), k = v.curv / 100, z = 100 / v.zoom; warp(cnv, (x, y, o) => { const dx = (x - cx) / R, dy = (y - cy) / R, r2 = dx * dx + dy * dy, m = (1 + k * r2) * z; o[0] = cx + dx * m * R; o[1] = cy + dy * m * R; }); } },
   polar: { name: "Polar Coordinates", cat: "Distort", p: [["amount", "Interpolation", 0, 100, 100, "%"]], post: (cnv, v) => { const w = cnv.width, h = cnv.height, cx = w / 2, cy = h / 2, R = Math.min(cx, cy), k = v.amount / 100; warp(cnv, (x, y, o) => { const dx = x - cx, dy = y - cy, ang = (Math.atan2(dx, -dy) / (2 * Math.PI) + 1) % 1, r = Math.hypot(dx, dy) / R; o[0] = x + (ang * w - x) * k; o[1] = y + (r * h - y) * k; }); } },
@@ -1198,14 +1215,14 @@ Object.assign(FX, {
     ["sx", "Shift X", -4000, 4000, 0, "px"],
     ["sy", "Shift Y", -4000, 4000, 0, "px"],
     ["rot", "Rotate", -3600, 3600, 0, "°"],
-    ["wrapx", "Wrap X (0 None · 1 Reflect · 2 Tile)", 0, 2, 1, ""],
-    ["wrapy", "Wrap Y (0 None · 1 Reflect · 2 Tile)", 0, 2, 1, ""],
+    ["wrapx", "Wrap X (0 None · 1 Reflect · 2 Tile)", 0, 2, 0, ""],
+    ["wrapy", "Wrap Y (0 None · 1 Reflect · 2 Tile)", 0, 2, 0, ""],
     ["shutter", "Shutter Duration", 0, 8, 1, " frames"],
     ["sshift", "Shutter Shift", -1, 1, 0, ""],
     ["bias", "Exposure Bias", 0, 1, 0.5, ""],
     ["bright", "Brightness", 0, 10, 1, ""],
     ["quality", "Max Samples", 2, 64, 32, ""]
-  ], post: fxCurveMotion }
+  ], post: (cnv, v, f, c, l, inst) => withinEdges(cnv, part => fxCurveMotion(part, v, f, c, l, inst)) }
 });
 // ---------------- Z_FlameAura: flame-shaped edge glow around a cut-out subject, kept behind it ----------------
 const zfaHash = (x, y, s) => { let h = (x * 374761393 + y * 668265263 + s * 2246822519) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); return ((h ^ (h >>> 16)) >>> 0) / 4294967296; };
@@ -1829,6 +1846,39 @@ function squishAt(c, inst, fv, local) {
   const osc = fv.beat >= 0.5 ? 1 : Math.sin(w2), q = Math.max(-0.8, amt * osc + fv.squish / 100);
   return { sx: 1 + q, sy: 1 / (1 + q), skx: fv.skx + fv.wobble * amt * Math.cos(w2) * (fv.beat >= 0.5 ? 0 : 1), sky: fv.sky, anchor: Math.round(fv.anchor) };
 }
+// ---------- A compiled clip's own edges ----------
+// Compiling one clip gives the new comp the edges the clip had at that moment (comp.box). A zoom inside, or a
+// Z_CurveMotion zoom on the compiled layer, grows the picture within them. Scaling the compiled layer still resizes it.
+function edgeRect(b, W, H) {   // {ar, s, dx, dy}: footage shape, resting scale and offset -> centred rectangle in frame pixels
+  const fw = Math.min(W, H * b.ar), fh = fw / b.ar, cx = (b.dx || 0) * W, cy = (b.dy || 0) * H;
+  const x0 = Math.max(-W / 2, cx - fw * b.s / 2), x1 = Math.min(W / 2, cx + fw * b.s / 2), y0 = Math.max(-H / 2, cy - fh * b.s / 2), y1 = Math.min(H / 2, cy + fh * b.s / 2);
+  return x1 - x0 < 1 || y1 - y0 < 1 || (x1 - x0 > W - 1 && y1 - y0 > H - 1) ? null : { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+// where a clip rests when it is not zooming: its footage shape, moved by its still position and its smallest scale
+function restingShape(c) {
+  const m = media[c.media];
+  const shape = c.type === "comp" ? project.comps[c.comp] && project.comps[c.comp].box : (c.type === "video" || c.type === "image") && m && m.w && m.h ? { ar: m.w / m.h, s: 1, dx: 0, dy: 0 } : null;
+  if (!shape) return null;
+  const still = k => c.props[k] ? c.props[k].v : DEF[k], keys = k => c.props[k] && c.props[k].keys.length ? c.props[k].keys.map(q => q.v) : null;
+  if (["rot", "ax", "ay"].some(k => keys(k) || still(k))) return null;
+  const sk = keys("scale"), s = (sk ? Math.min(...sk) : still("scale")) / 100;
+  if (sk && Math.min(...sk) < Math.max(...sk) / 2) return null;        // a pop-in from nothing has no resting size
+  if ((keys("x") || keys("y")) && !(sk && Math.max(...sk) > Math.min(...sk))) return null;   // a slide moves the edges on purpose
+  const W = +cv.dataset.w, H = +cv.dataset.h;
+  return { ar: shape.ar, s: shape.s * s, dx: (shape.dx || 0) * s + (keys("x") ? 0 : still("x") / W), dy: (shape.dy || 0) * s + (keys("y") ? 0 : still("y") / H) };
+}
+// run an effect on only the part of the layer canvas inside the comp's edges, so the edges themselves never move
+function withinEdges(cnv, run) {
+  const B = cnv._box; if (!B) return run(cnv);
+  const r = B.r, P = [[r.x, r.y], [r.x + r.w, r.y], [r.x + r.w, r.y + r.h], [r.x, r.y + r.h]].map(([x, y]) => [B.m.a * x + B.m.c * y + B.m.e, B.m.b * x + B.m.d * y + B.m.f]);
+  const x0 = Math.max(0, Math.round(Math.min(...P.map(p => p[0])))), x1 = Math.min(cnv.width, Math.round(Math.max(...P.map(p => p[0]))));
+  const y0 = Math.max(0, Math.round(Math.min(...P.map(p => p[1])))), y1 = Math.min(cnv.height, Math.round(Math.max(...P.map(p => p[1]))));
+  if (x1 - x0 < 2 || y1 - y0 < 2) return run(cnv);
+  const part = pool("edges"); part.width = x1 - x0; part.height = y1 - y0; part.getContext("2d").drawImage(cnv, -x0, -y0); part._edge = cnv._edge; part._box = null;
+  run(part);
+  const x = cnv.getContext("2d"); x.save(); x.setTransform(1, 0, 0, 1, 0, 0); x.globalAlpha = 1; x.globalCompositeOperation = "source-over"; x.filter = "none"; x.clearRect(0, 0, cnv.width, cnv.height);
+  x.beginPath(); P.forEach((p, i) => i ? x.lineTo(p[0], p[1]) : x.moveTo(p[0], p[1])); x.closePath(); x.clip(); x.drawImage(part, x0, y0); x.restore();
+}
 function applyPost(cnv, c, local, f) { cnv._edge = null; for (const inst of activeFx(c)) { const d = FX[inst.type]; if (d.post) d.post(cnv, fxVals(c, inst, local), f, c, local, inst); } }
 const hasPost = c => activeFx(c).some(i => FX[i.type].post || FX[i.type].layer);
 let fxExtraFilter = "";
@@ -1944,6 +1994,7 @@ function ecHTML() {
   return `<div class="ecname">${esc(c.name)} <span style="float:right"><button class="ecbtn ecwide" data-fxclip="all">Copy all</button>${pasteBtn} <button class="ecbtn ecwide" data-act="savepreset">Save preset</button></span></div>` + blendRow + c.fx.map(inst => {
     const d = FX[inst.type]; if (!d) return "";
     return `<div class="ecfx${inst.on ? "" : " off"}" data-inst="${inst.id}"><div class="echead"><button class="ecbtn${inst.on ? " on" : ""}" data-ec="on" aria-label="Effect on or off">fx</button><b>${d.name}</b><button class="ecbtn" data-ec="up" aria-label="Move up">↑</button><button class="ecbtn" data-ec="down" aria-label="Move down">↓</button><button class="ecbtn" data-ec="copy" aria-label="Copy effect" title="Copy effect">⎘</button><button class="ecbtn" data-ec="dup" aria-label="Duplicate effect" title="Duplicate effect">⧉</button><button class="ecbtn" data-ec="reset" aria-label="Reset">⟲</button><button class="ecbtn" data-ec="del" aria-label="Delete effect">✕</button></div>` +
+      (inst.type === "mask" ? `<div class="chips"><button class="btn" data-maskedit>Edit on screen</button></div>` : "") +
       (d.colors || []).map(([k, label]) => `<div class="ecrow"><span></span><span>${label}</span><input type="color" data-eccol="${k}" value="${colOf(inst, k)}" aria-label="${label}"></div>`).join("") +
       d.p.map(p => { const k = fxKey(inst, p[0]), pp = c.props[k], val = valueAt(c, k, localT(c)); return `<div class="ecrow" data-k="${k}"><button class="lw${pp && pp.keys.length ? " on" : ""}" data-ecw aria-label="Animate ${p[1]}"><svg class="i"><use href="#i-watch"/></svg></button><span>${esc(cleanLabel(p[1]))}</span><span class="ecnav"><button data-ecnav="prev" aria-label="Previous keyframe">◀</button><button class="eckey${keyHere(c, k) ? " has" : ""}" data-eck aria-label="Add or remove keyframe"><svg class="i"><use href="#i-key"/></svg></button><button data-ecnav="next" aria-label="Next keyframe">▶</button></span><output>${fmtVal(val, p)}</output>${isToggleP(p) ? `<label class="ecchk"><input type="checkbox" data-ecc ${val >= 0.5 ? "checked" : ""} aria-label="${esc(cleanLabel(p[1]))}"><span></span></label>` : choiceOpts(p) ? `<select class="ecsel" data-ecs aria-label="${esc(cleanLabel(p[1]))}">${choiceOpts(p).map(o => `<option value="${o[0]}"${Math.round(val) === o[0] ? " selected" : ""}>${o[1]}</option>`).join("")}</select>` : `<input type="range" min="${p[2]}" max="${p[3]}" step="${p[3] - p[2] > 20 ? 1 : 0.01}" value="${val}" data-ecr aria-label="${p[1]}">`}</div>`; }).join("") + `</div>`;
   }).join("");
@@ -1967,6 +2018,7 @@ const ecClick = e => {
   const fi = e.target.closest("[data-fx]"); if (fi && (e.target.closest("[data-fxadd]") || e.detail >= 2)) return applyFxToSelection(fi.dataset.fx);
   if (e.target.closest('#eclist [data-act="savepreset"]')) return openSavePreset();
   const ec = e.target.closest("[data-ec]"), inst = e.target.closest("[data-inst]");
+  if (e.target.closest("[data-maskedit]") && inst) return maskEdit(inst.dataset.inst);
   const fxclip = e.target.closest("[data-fxclip]"); if (fxclip) return fxclip.dataset.fxclip === "paste" ? fxPaste() : fxCopy(sel());
   if (ec && inst) return ec.dataset.ec === "copy" ? fxCopy(sel(), inst.dataset.inst) : effectOp(sel(), ec.dataset.ec, inst.dataset.inst);
   const row = e.target.closest(".ecrow[data-k]"), c = sel(); if (!row || !c) return;
@@ -2211,7 +2263,7 @@ function lanesFor(c) {
   return ALL_PROPS.filter(p => animated.includes(p) || (c.props[p[0]] && c.props[p[0]].v !== p[4] && p[0] !== "remap"));
 }
 function render() {
-  liveTouch();
+  wake(); liveTouch();
   registerAllFx();
   const pad = PAD(), total = Math.max(duration() + 5, 15), W = total * pps + pad * 2;
   strip.style.width = (total * pps + pad + 240) + "px";
@@ -2720,6 +2772,7 @@ function actions() {
     if (canFrame(c)) list.push(["fitclip", "transform", "Fit to frame"], ["fillclip", "transform", "Fill frame"]);
     if (c.type !== "audio") list.push(["frame", "transform", "Move / resize", frm ? "on" : ""]);
     list.push(["adjust", "plus", "Adjustment layer"]);
+    if (c.type !== "audio") list.push(["mask", "transform", "Mask", mk ? "on" : ""]);
     if (!matchMedia("(min-width:800px)").matches) list.push(["fxsheet", "fx", "Adjust", (c.fx && c.fx.length) ? "" : ""]);
     list.push(["m:keys", "key", "Keyframe"], SEP, ["compile", "compile", "Compile"], SEP, ["split", "split", "Split"], ...TRIMS, SEP, ["duplicate", "dup", "Duplicate"], ["copy", "copy", "Copy"], ["paste", "paste", "Paste"], ["delete", "del", "Delete", "danger"], SEP);
     if (isMedia(c)) list.push(["m:time", "remap", "Time", c.remap ? "on" : ""], ["m:speed", "speed", "Speed"]);
@@ -2851,6 +2904,7 @@ function run(act) {
   if (act === "tstretch") return openTimeStretch();
   if (act === "markers") return openMarkerChooser();
   if (act === "adjust") return addAdjustment();
+  if (act === "mask") return openMaskChooser();
   if (act === "blend") return openBlendChooser();
   if (act === "frame") return frameMode(!frm);
   if (act === "fitclip" || act === "fillclip") return frameClips(act.slice(0, -4), false);
@@ -3612,7 +3666,7 @@ function composite(g2, lay, c, local, depth) {
   g2.save(); g2.setTransform(1, 0, 0, 1, 0, 0); g2.filter = "none"; g2.globalAlpha = 1;
   if (BLEND_NATIVE[mode]) {
     // an adjustment layer at full strength replaces what is under it (so moving or keying it behaves like After Effects)
-    if (c.type === "adjust" && mode === "normal" && valueAt(c, "opacity", local) >= 99.9) { g2.clearRect(0, 0, g2.canvas.width, g2.canvas.height); g2.drawImage(lay, 0, 0); bg(); }
+    if (c.type === "adjust" && mode === "normal" && valueAt(c, "opacity", local) >= 99.9 && !activeFx(c).some(i => i.type === "mask")) { g2.clearRect(0, 0, g2.canvas.width, g2.canvas.height); g2.drawImage(lay, 0, 0); bg(); }
     else { g2.globalCompositeOperation = BLEND_NATIVE[mode]; g2.drawImage(lay, 0, 0); if (mode.endsWith("alpha")) bg(); }
   } else { blendPixels(g2, lay, mode, mode === "dancing" ? Math.floor(local * FPS) : 1); if (mode.endsWith("luma")) bg(); }
   g2.restore();
@@ -3754,22 +3808,159 @@ function frameClips(mode, all) {
   toast({ fit: "Fitted", fill: "Filled", reset: "Reset" }[mode] + " " + list.length + " clip" + (list.length > 1 ? "s" : ""));
 }
 
+// ---------- Masks (like After Effects): rectangle, ellipse or pen shapes that cut a layer ----------
+// A mask is stored as an effect, so it keyframes, copies, undoes and saves like one. All masks on a layer combine in order.
+FX.mask = { name: "Mask", cat: "Masks", p: [
+  ["shape", "Shape (0 Rectangle · 1 Ellipse · 2 Pen)", 0, 2, 0, ""], ["mode", "Mode (0 Add · 1 Subtract · 2 Intersect)", 0, 2, 0, ""], ["invert", "Invert", 0, 1, 0, ""],
+  ["feather", "Feather", 0, 400, 0, "px"], ["grow", "Expansion", -300, 300, 0, "px"], ["op", "Mask Opacity", 0, 100, 100, "%"],
+  ["x", "Mask X", -4000, 4000, 0, "px"], ["y", "Mask Y", -4000, 4000, 0, "px"], ["w", "Width", 2, 8000, 600, "px"], ["h", "Height", 2, 8000, 600, "px"],
+  ["scale", "Mask Scale", 1, 1000, 100, "%"], ["rot", "Mask Rotation", -3600, 3600, 0, "°"]], post: fxMask };
+// the outline in the mask's own coordinates
+function maskPoints(inst, v) {
+  const shape = Math.round(v.shape);
+  if (shape === 2) return inst.pts || [];
+  if (shape === 1) return Array.from({ length: 64 }, (_, i) => [Math.cos(i / 64 * 2 * Math.PI) * v.w / 2, Math.sin(i / 64 * 2 * Math.PI) * v.h / 2]);
+  return [[-v.w / 2, -v.h / 2], [v.w / 2, -v.h / 2], [v.w / 2, v.h / 2], [-v.w / 2, v.h / 2]];
+}
+function fxMask(cnv, v, f, c, l, inst) {
+  const all = activeFx(c).filter(i => i.type === "mask"); if (!all.length || all[0].id !== inst.id || !cnv._m) return;
+  const list = all.map(i => ({ i, v: fxVals(c, i, l) })).filter(m => !m.i.draft && maskPoints(m.i, m.v).length > 2); if (!list.length) return;
+  const w = cnv.width, h = cnv.height, M = cnv._m;
+  const clear = key => { const t = pool(key); t.width = w; t.height = h; return [t, t.getContext("2d")]; };
+  const [acc, ax] = clear("mkA");
+  if (Math.round(list[0].v.mode) !== 0) { ax.fillStyle = "#fff"; ax.fillRect(0, 0, w, h); }
+  for (const { i, v: m } of list) {
+    const [one, ox] = clear("mkO"), pts = maskPoints(i, m);
+    ox.setTransform(M.a, M.b, M.c, M.d, M.e, M.f); ox.translate(m.x, m.y); ox.rotate(m.rot * Math.PI / 180); ox.scale(m.scale / 100, m.scale / 100);
+    ox.beginPath(); pts.forEach((p, n) => n ? ox.lineTo(p[0], p[1]) : ox.moveTo(p[0], p[1])); ox.closePath(); ox.fillStyle = ox.strokeStyle = "#fff"; ox.fill();
+    if (m.grow) { ox.globalCompositeOperation = m.grow > 0 ? "source-over" : "destination-out"; ox.lineJoin = "round"; ox.lineWidth = Math.abs(m.grow) * 2 / (m.scale / 100); ox.stroke(); }
+    let shape = one;
+    if (m.feather > 0) { const [soft, sx] = clear("mkS"); sx.filter = `blur(${(m.feather * f / 2).toFixed(2)}px)`; sx.drawImage(one, 0, 0); shape = soft; }
+    if (m.invert >= 0.5) { const [inv, ix] = clear("mkI"); ix.fillStyle = "#fff"; ix.fillRect(0, 0, w, h); ix.globalCompositeOperation = "destination-out"; ix.drawImage(shape, 0, 0); shape = inv; }
+    const mode = Math.round(m.mode);
+    ax.globalAlpha = m.op / 100; ax.globalCompositeOperation = mode === 1 ? "destination-out" : mode === 2 ? "destination-in" : "source-over"; ax.drawImage(shape, 0, 0);
+    ax.globalAlpha = 1; ax.globalCompositeOperation = "source-over";
+  }
+  withCtx(cnv, x => { x.globalCompositeOperation = "destination-in"; x.globalAlpha = 1; x.filter = "none"; x.drawImage(acc, 0, 0); });
+}
+let mk = null;                                            // the on-screen mask editor
+function addMask(shape) {
+  const c = sel(); if (!c || c.type === "audio") return toast("Select a picture layer first");
+  commit(); const id = addEffect(c, "mask", false), inst = c.fx.find(i => i.id === id);
+  c.fx.splice(c.fx.indexOf(inst), 1); c.fx.splice(c.fx.filter(i => i.type === "mask").length, 0, inst);   // masks come before the other effects
+  const [dw, dh] = baseSize(c);
+  prop(c, fxKey(inst, "shape")).v = shape; prop(c, fxKey(inst, "w")).v = Math.round(dw * 0.6); prop(c, fxKey(inst, "h")).v = Math.round(dh * 0.6);
+  if (shape === 2) { inst.pts = []; inst.draft = true; }
+  maskEdit(id); render();
+  toast(shape === 2 ? "Tap to place points. Tap the first point (or Close shape) to finish" : "Drag inside to move the mask, drag a corner to resize it");
+}
+function openMaskChooser() {
+  const c = sel(); if (!c || c.type === "audio") return toast("Select a picture layer first");
+  const have = (c.fx || []).filter(i => i.type === "mask");
+  openChooser("Masks", [["New mask", [["Rectangle", () => addMask(0)], ["Ellipse", () => addMask(1)], ["Pen (draw points)", () => addMask(2)]]],
+    ...(have.length ? [["Edit on screen", have.map((i, n) => ["Mask " + (n + 1), () => maskEdit(i.id)])]] : [])]);
+}
+function maskNow() {                                      // the layer and mask being edited, looked up fresh (undo replaces objects)
+  if (!mk) return null; const c = sel(); if (!c || c.id !== mk.layer) return null;
+  const inst = (c.fx || []).find(i => i.id === mk.id); if (!inst) return null;
+  const local = fxLocal(c, clamp(T - c.start, 0, c.dur)), v = fxVals(c, inst, local), b = clipBox(c, mk.el);
+  const o = b.to(0, 0), ex = b.to(100, 0), ey = b.to(0, 100), a = (ex[0] - o[0]) / 100, bb = (ex[1] - o[1]) / 100, cc = (ey[0] - o[0]) / 100, d = (ey[1] - o[1]) / 100, det = a * d - bb * cc || 1e-9;
+  const r = v.rot * Math.PI / 180, co = Math.cos(r), si = Math.sin(r), k = v.scale / 100;
+  const toLayer = p => { const X = p[0] - o[0], Y = p[1] - o[1]; return [(d * X - cc * Y) / det, (a * Y - bb * X) / det]; };
+  return { c, inst, v, toLayer,
+    toScreen: p => b.to(v.x + (p[0] * co - p[1] * si) * k, v.y + (p[0] * si + p[1] * co) * k),
+    toMask: p => { const q = toLayer(p), X = (q[0] - v.x) / k, Y = (q[1] - v.y) / k; return [X * co + Y * si, -X * si + Y * co]; } };
+}
+function maskEdit(id) {
+  if (mk) {
+    const old = L().find(x => x.id === mk.layer), inst = old && (old.fx || []).find(i => i.id === mk.id);
+    if (inst && inst.draft) { if (inst.pts.length > 2) delete inst.draft; else { for (const p of FX.mask.p) delete old.props[fxKey(inst, p[0])]; old.fx.splice(old.fx.indexOf(inst), 1); } }
+    removeEventListener("keydown", mk.keys, true); mk.el.remove(); mk = null; if (!id) return render();
+  }
+  const c = sel(); if (!id || !c) return;
+  if (frm) frameMode(false); if (playing) setPlaying(false); closeSheet(); if (typeof closeAdjustSheet === "function") closeAdjustSheet();
+  const el = document.createElement("div"); el.className = "frm mkw";
+  el.innerHTML = `<canvas class="frm-cv" aria-label="Edit the mask on the picture"></canvas><div class="frm-bar"><button data-mk="mode"></button><button data-mk="invert">Invert</button><button data-mk="soft-">Feather −</button><button data-mk="soft+">Feather +</button><button data-mk="key">◆ Keyframe</button><button data-mk="point">Undo point</button><button data-mk="close">Close shape</button><button data-mk="new">＋ Mask</button><button data-mk="del">Delete</button><button data-mk="done" class="on">Done</button></div>`;
+  $(".monitor").appendChild(el); mk = { el, cv: el.querySelector("canvas"), id, layer: c.id };
+  mk.keys = e => { if (e.key === "Escape") { e.stopPropagation(); maskEdit(null); } else if (e.key === "Enter" && mk) { const n = maskNow(); if (n && n.inst.draft && n.inst.pts.length > 2) { delete n.inst.draft; render(); } } };
+  addEventListener("keydown", mk.keys, true);
+  el.querySelector(".frm-bar").addEventListener("click", e => {
+    const btn = e.target.closest("[data-mk]"), n = maskNow(); if (!btn) return; const a = btn.dataset.mk;
+    if (a === "done" || !n) return maskEdit(null);
+    const { c: cc, inst, v } = n, key = p => fxKey(inst, p);
+    if (a === "new") return openMaskChooser();
+    commit();
+    if (a === "mode") setValue(cc, key("mode"), (Math.round(v.mode) + 1) % 3);
+    else if (a === "invert") setValue(cc, key("invert"), v.invert >= 0.5 ? 0 : 1);
+    else if (a === "soft-" || a === "soft+") setValue(cc, key("feather"), clamp(Math.round(v.feather + (a === "soft+" ? 10 : -10)), 0, 400));
+    else if (a === "point") { if (inst.pts && inst.pts.length) { inst.pts.pop(); if (inst.pts.length < 3) inst.draft = true; } }
+    else if (a === "close") { if (inst.pts && inst.pts.length > 2) delete inst.draft; else toast("Place at least 3 points"); }
+    else if (a === "key") {
+      const names = ["x", "y", "scale", "rot", ...(Math.round(v.shape) === 2 ? [] : ["w", "h"]), "feather"];
+      for (const p of names) { const pp = prop(cc, key(p)); if (!pp.keys.length) toggleWatch(cc, key(p)); else if (!keyHere(cc, key(p))) toggleKeyHere(cc, key(p)); }
+      if (!cc.open) cc.open = 1; toast("Mask keyframed here. Move the playhead, then move the mask");
+    }
+    else if (a === "del") { for (const p of FX.mask.p) delete cc.props[key(p[0])]; cc.fx.splice(cc.fx.indexOf(inst), 1); return maskEdit(null); }
+    render();
+  });
+  let g = null;
+  const at = e => { const r = mk.cv.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+  const insidePoly = (p, q) => { let inside = false; for (let i = 0, j = q.length - 1; i < q.length; j = i++) if ((q[i][1] > p[1]) !== (q[j][1] > p[1]) && p[0] < (q[j][0] - q[i][0]) * (p[1] - q[i][1]) / (q[j][1] - q[i][1]) + q[i][0]) inside = !inside; return inside; };
+  mk.cv.addEventListener("pointerdown", e => {
+    e.preventDefault(); mk.cv.setPointerCapture(e.pointerId); const n = maskNow(); if (!n) return maskEdit(null);
+    const p = at(e), { c: cc, inst, v } = n, pen = Math.round(v.shape) === 2, outline = maskPoints(inst, v).map(n.toScreen);
+    const handles = pen || Math.round(v.shape) === 0 ? outline : [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([a, b]) => n.toScreen([a * v.w / 2, b * v.h / 2]));
+    const hit = handles.findIndex(q => Math.hypot(q[0] - p[0], q[1] - p[1]) < 18);
+    if (inst.draft) {
+      if (hit === 0 && inst.pts.length > 2) { commit(); delete inst.draft; return render(); }
+      if (hit < 0) { commit(); inst.pts.push(n.toMask(p).map(q => +q.toFixed(1))); return render(); }
+    }
+    if (hit >= 0) g = { kind: pen ? "point" : "size", i: hit, done: false, from: p };
+    else if (insidePoly(p, outline)) g = { kind: "move", done: false, from: p, start: n.toLayer(p), x: v.x, y: v.y };
+  });
+  mk.cv.addEventListener("pointermove", e => {
+    if (!g) return; const p = at(e), n = maskNow(); if (!n) return; if (!g.done) { if (Math.hypot(p[0] - g.from[0], p[1] - g.from[1]) < 3) return; commit(); g.done = true; }
+    const { c: cc, inst } = n, key = k => fxKey(inst, k);
+    if (g.kind === "move") { const q = n.toLayer(p); setValue(cc, key("x"), +(g.x + q[0] - g.start[0]).toFixed(1)); setValue(cc, key("y"), +(g.y + q[1] - g.start[1]).toFixed(1)); }
+    else if (g.kind === "point") inst.pts[g.i] = n.toMask(p).map(q => +q.toFixed(1));
+    else { const q = n.toMask(p); setValue(cc, key("w"), Math.max(2, Math.round(Math.abs(q[0]) * 2))); setValue(cc, key("h"), Math.max(2, Math.round(Math.abs(q[1]) * 2))); }
+    frameRenderSoon();
+  });
+  const up = () => { if (g) { g = null; render(); refreshSheet(); } };
+  mk.cv.addEventListener("pointerup", up); mk.cv.addEventListener("pointercancel", up);
+}
+function maskDraw() {
+  if (!mk) return; const n = maskNow(); if (!n) return maskEdit(null);
+  const cn = mk.cv, w = mk.el.clientWidth, h = mk.el.clientHeight, dpr = devicePixelRatio || 1;
+  if (cn.width !== Math.round(w * dpr) || cn.height !== Math.round(h * dpr)) { cn.width = Math.round(w * dpr); cn.height = Math.round(h * dpr); }
+  const g2 = cn.getContext("2d"); g2.setTransform(dpr, 0, 0, dpr, 0, 0); g2.clearRect(0, 0, w, h);
+  const { inst, v } = n, shape = Math.round(v.shape), pts = maskPoints(inst, v).map(n.toScreen);
+  mk.el.querySelector('[data-mk="mode"]').textContent = "Mode: " + ["Add", "Subtract", "Intersect"][Math.round(v.mode)];
+  mk.el.querySelector('[data-mk="invert"]').classList.toggle("on", v.invert >= 0.5);
+  for (const k of ["point", "close"]) mk.el.querySelector(`[data-mk="${k}"]`).hidden = shape !== 2 || (k === "close" && !inst.draft);
+  if (!pts.length) return;
+  g2.strokeStyle = "#ffd23c"; g2.lineWidth = 2; g2.beginPath(); pts.forEach((p, i) => i ? g2.lineTo(p[0], p[1]) : g2.moveTo(p[0], p[1])); if (!inst.draft) g2.closePath(); g2.stroke();
+  const handles = shape === 1 ? [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([a, b]) => n.toScreen([a * v.w / 2, b * v.h / 2])) : pts;
+  handles.forEach((p, i) => { g2.fillStyle = inst.draft && !i ? "#ff5a3c" : "#fff"; g2.fillRect(p[0] - 5, p[1] - 5, 10, 10); g2.strokeRect(p[0] - 5, p[1] - 5, 10, 10); });
+}
+
 // ---------- hands-on framing: move and resize clips right in the preview ----------
 let frm = null;
-function clipBox(c) {                                     // screen corners, anchor and pixels-per-comp-unit of a layer at the playhead
+function clipBox(c, host) {                                     // screen corners, anchor and pixels-per-comp-unit of a layer at the playhead
   const W = +cv.dataset.w, H = +cv.dataset.h, local = fxLocal(c, clamp(T - c.start, 0, c.dur)), v = k => valueAt(c, k, local);
-  const r = cv.getBoundingClientRect(), o = frm.el.getBoundingClientRect(), k = r.width / W, [dw, dh] = baseSize(c);
+  const r = cv.getBoundingClientRect(), o = (host || frm.el).getBoundingClientRect(), k = r.width / W, [dw, dh] = baseSize(c);
   let x = v("x"), y = v("y"), s = v("scale") / 100, sx = 1, sy = 1;
   if (c.sw.td) { const p = 1600 / Math.max(200, 1600 + v("z")); x *= p; y *= p; s *= p; sx = Math.cos(v("ry") * Math.PI / 180); sy = Math.cos(v("rx") * Math.PI / 180); }
   const a = v("rot") * Math.PI / 180, co = Math.cos(a), si = Math.sin(a), ax = v("ax"), ay = v("ay");
   const to = (lx, ly) => { const X = (lx - ax) * s * sx, Y = (ly - ay) * s * sy; return [r.left - o.left + (W / 2 + x + X * co - Y * si) * k, r.top - o.top + (H / 2 + y + X * si + Y * co) * k]; };
-  return { c, k, pts: [to(-dw / 2, -dh / 2), to(dw / 2, -dh / 2), to(dw / 2, dh / 2), to(-dw / 2, dh / 2)], anchor: to(ax, ay) };
+  return { c, k, to, pts: [to(-dw / 2, -dh / 2), to(dw / 2, -dh / 2), to(dw / 2, dh / 2), to(-dw / 2, dh / 2)], anchor: to(ax, ay) };
 }
 const inQuad = (p, q) => { let inside = false; for (let i = 0, j = 3; i < 4; j = i++) if ((q[i][1] > p[1]) !== (q[j][1] > p[1]) && p[0] < (q[j][0] - q[i][0]) * (p[1] - q[i][1]) / (q[j][1] - q[i][1]) + q[i][0]) inside = !inside; return inside; };
 const framable = () => L().filter(c => c.type !== "audio" && c.type !== "adjust" && c.sw.eye && !c.sw.lock && T >= c.start && T < c.start + c.dur + 1e-3);
 function frameMode(on) {
   if (!on) { if (frm) { frm.el.remove(); frm = null; render(); } return; }
   if (frm) return;
+  if (mk) maskEdit(null);
   const el = document.createElement("div"); el.className = "frm";
   el.innerHTML = `<canvas class="frm-cv" aria-label="Drag to move a clip, pinch or drag a corner to resize"></canvas><div class="frm-bar"><button data-frm="fit">Fit</button><button data-frm="fill">Fill</button><button data-frm="fitall">Fit all</button><button data-frm="fillall">Fill all</button><button data-frm="reset">Reset</button><button data-frm="done" class="on">Done</button></div>`;
   $(".monitor").appendChild(el); frm = { el, cv: el.querySelector("canvas") };
@@ -3838,7 +4029,7 @@ function applySizes() {
   app.classList.toggle("slim", !!sizes.layers && innerWidth >= 760 && sizes.layers < 236);   // narrow layer column: keep eye, sound and name
 }
 let sizeRaf = 0;
-function resized() { if (!sizeRaf) sizeRaf = requestAnimationFrame(() => { sizeRaf = 0; applySizes(); fitCanvas(); placeBlade(); if (graphOn) drawGraph(); if (typeof zsPlace === "function") zsPlace(); frameDraw(); flowRefresh(); }); }
+function resized() { if (!sizeRaf) sizeRaf = requestAnimationFrame(() => { sizeRaf = 0; applySizes(); fitCanvas(); placeBlade(); if (graphOn) drawGraph(); if (typeof zsPlace === "function") zsPlace(); frameDraw(); maskDraw(); flowRefresh(); }); }
 document.querySelectorAll("[data-split]").forEach(h => {
   const key = h.dataset.split;
   h.addEventListener("pointerdown", e => {
@@ -3874,6 +4065,9 @@ const BUILTIN_PRESETS = {
   "Bounce In": { anim: { scale: { keys: [[0, 0, "Overshoot"], [0.45, 100]] } } },
   "Shake Hit": { fx: [{ type: "shake", v: { speed: 22, rot: 5 }, keys: { amount: [[0, 90, "Expo Out"], [0.5, 0]] } }] },
   "Flash Hit": { fx: [{ type: "exposure", keys: { exp: [[0, 2.5, "Expo Out"], [0.3, 0]] } }] },
+  "Inward Ripple Transition": { fx: [
+    { type: "ripple", v: { len: 70, speed: 3, radius: 100, dir: -100 }, keys: { amp: [[0, 0, "Ease In"], [0.4, 22, "Ease Out"], [0.9, 0]], pull: [[0, 0, "Ease In"], [0.4, 60, "Ease Out"], [0.9, 0]], ring: [[0, 0, "Ease In"], [0.4, 55, "Ease Out"], [0.9, 0]] } },
+    { type: "exposure", keys: { exp: [[0.2, 0, "Expo In"], [0.4, 2.2, "Expo Out"], [0.75, 0]] } }] },
   "Glitch Burst": { fx: [{ type: "glitch", v: { amount: 85, rate: 20 } }, { type: "rgbsplit", keys: { amount: [[0, 40, "Expo Out"], [0.4, 0]] } }] },
   "Shockwave Hit": { fx: [{ type: "shockwave", keys: { done: [[0, 0, "Ease Out"], [0.6, 100]] } }] },
   "RGB Hit": { fx: [{ type: "chroma", keys: { amount: [[0, 80, "Expo Out"], [0.35, 0]] } }] },
@@ -4001,7 +4195,7 @@ function openCompileSheet() {
   sheetKind = "compile";
   sheet.innerHTML = `<header><h3>Compile ${list.length} layer${list.length > 1 ? "s" : ""}</h3><button class="ib" data-close aria-label="Close"><svg class="i"><use href="#i-x"/></svg></button></header>
     <div class="field"><label for="cname">New comp name</label><input id="cname" type="text" value="Comp ${project.n + 1}"></div>
-    ${one ? `<div class="chips"><button class="chip on" data-cmode="keep">Keep effects and timing on this layer</button><button class="chip" data-cmode="move">Move everything into the new comp</button></div><p class="note">Zoom, position and rotation always go inside the new comp, so its edges stay at the frame.</p>` : `<p class="note">All selected layers, with their effects and keyframes, move into the new comp. A single comp layer takes their place.</p>`}
+    ${one ? `<div class="chips"><button class="chip on" data-cmode="keep">Keep effects and timing on this layer</button><button class="chip" data-cmode="move">Move everything into the new comp</button></div><p class="note">Zoom, position and rotation go inside the new comp. The comp keeps the clip's current edges, so zooming stays within them.</p>` : `<p class="note">All selected layers, with their effects and keyframes, move into the new comp. A single comp layer takes their place.</p>`}
     <div class="chips"><button class="btn main" data-compile>Compile</button></div>`;
   sheet.classList.add("on");
 }
@@ -4016,7 +4210,7 @@ function compile(ids, mode = "move", name) {
   // Zoom, position and rotation always go inside the new comp: the comp has its own edges (the frame), and the clip
   // zooms past them inside it. The comp layer only moves or scales if the user animates the comp layer itself.
   const placed = !keep ? [] : [...PROPS.transform, ...PROPS.three].map(p => p[0]).filter(k => { const p = src.props[k]; return k !== "opacity" && p && (p.keys.length || p.v !== DEF[k]); });
-  const shaped = placed.length ? (src.fx || []).filter(i => i.type === "squish" || i.type === "velstretch") : [];   // these bend the placed clip, so they travel with it
+  const shaped = placed.length ? (src.fx || []).filter(i => i.type === "squish" || i.type === "velstretch" || i.type === "mask") : [];   // these bend the placed clip, so they travel with it
   const retimed = !!(src.remap || src.freeze !== undefined);
   // keyframes can follow the footage inside only when time runs evenly; otherwise the whole layer moves in, so nothing drifts
   const allIn = keep && isMedia(src) && ((retimed && (shaped.length || placed.some(k => src.props[k].keys.length))) || (shaped.length && src.speed !== 1));
@@ -4050,11 +4244,12 @@ function compile(ids, mode = "move", name) {
     registerFx(layer);
   }
   else if (list.length === 1 && src.blend) { layer.blend = src.blend; delete inner[0].blend; }   // a lone layer's blend mode must still mix with what is below
+  if (list.length === 1) { const box = restingShape(src); if (box) project.comps[id].box = box; }   // the new comp takes the clip's edges
   const at = L().indexOf(list[0]);
   for (const c of list) L().splice(L().indexOf(c), 1);
   L().splice(at, 0, layer);
   selected = layer.id; multi.clear(); selKeys.clear(); selectMode = false; closeSheet(); render();
-  toast(allIn ? `Compiled into "${layer.name}". The animation and timing moved inside together, so they stay in step.` : placed.length ? `Compiled into "${layer.name}". Zoom and position are inside it; the comp keeps its own edges.` : `Compiled into "${layer.name}". Double-click it (or Open comp) to edit inside.`);
+  toast(allIn ? `Compiled into "${layer.name}". The animation and timing moved inside together, so they stay in step.` : placed.length ? `Compiled into "${layer.name}". Zoom and position are inside it, within the clip's edges.` : `Compiled into "${layer.name}". Double-click it (or Open comp) to edit inside.`);
   return id;
 }
 function openComp(id) {
@@ -4645,6 +4840,11 @@ sheet.addEventListener("change", () => { if (["compile", "project", "compset", "
 // ---------- preview: live render with 3D layers and motion blur ----------
 // RAM preview: decode the frames a remapped (or very fast / slow) layer needs once, then play from memory
 const CACHE_FPS = 30, CACHE_MAX = 900, cache = {};          // cache[mediaId] = Map(frameIndex -> ImageBitmap)
+function cacheFull() {                                    // 900 large frames can be close to 2 GB, so count the bytes too
+  if (cacheTotal >= CACHE_MAX) return true;
+  let bytes = 0; for (const id in cache) { const first = cache[id].values().next().value; if (first) bytes += cache[id].size * first.width * first.height * 4; }
+  return bytes >= ((matchMedia("(pointer: coarse)").matches || (navigator.deviceMemory || 8) <= 4) ? 220e6 : 600e6);
+}
 let cacheBusy = false, cacheTimer = 0, cacheTotal = 0;
 // Pixel Motion: block-matching optical flow between two frames, then warp both toward the in-between time (like AE Pixel Motion / Twixtor)
 const flowCache = new WeakMap();
@@ -4706,10 +4906,10 @@ async function buildCache() {
   if (cacheBusy) return scheduleCache();
   const jobs = allLayers().filter(needsCache); if (!jobs.length) return;
   if (playing || exporting) return scheduleCache();      // the decoder belongs to playback and rendering
-  if (cacheTotal >= CACHE_MAX) {                         // full: throw away frames nothing uses any more
+  if (cacheFull()) {                                     // full: throw away frames nothing uses any more
     const used = {}; for (const c of jobs) { const u = used[c.media] ||= new Set(); for (const i of neededFrames(c)) u.add(i); }
     for (const id in cache) for (const [i, bmp] of cache[id]) if (!used[id] || !used[id].has(i)) { bmp.close(); cache[id].delete(i); cacheTotal--; }
-    if (cacheTotal >= CACHE_MAX) return;
+    if (cacheFull()) return;
   }
   cacheBusy = true; let later = false;
   try {
@@ -4734,9 +4934,9 @@ async function buildCache() {
           const onFrame = (now, meta) => {
             if (finished) return;
             const i = Math.round(meta.mediaTime * CACHE_FPS);
-            if (todo.includes(i) && cacheTotal < CACHE_MAX) grab(i);
+            if (todo.includes(i) && !cacheFull()) grab(i);
             if (++frames % 10 === 0) paintCacheBars();
-            if (meta.mediaTime >= hi || cacheTotal >= CACHE_MAX || playing || exporting || !allLayers().includes(c)) return end();
+            if (meta.mediaTime >= hi || cacheFull() || playing || exporting || !allLayers().includes(c)) return end();
             v.requestVideoFrameCallback(onFrame);
           };
           v.requestVideoFrameCallback(onFrame); v.onended = end; v.play().catch(end);
@@ -4746,7 +4946,7 @@ async function buildCache() {
       let n = 0;
       for (const i of todo) {
         if (store.has(i)) continue;
-        if (cacheTotal >= CACHE_MAX) { toast("Preview cache is full: lower the preview resolution or shorten the remap"); break; }
+        if (cacheFull()) { toast("Preview cache is full: lower the preview resolution or shorten the remap"); break; }
         if (!allLayers().includes(c)) break;
         if (playing || exporting) { later = true; break; }
         v.currentTime = Math.min(i / CACHE_FPS, Math.max(0, m.dur - 0.04));
@@ -4759,6 +4959,7 @@ async function buildCache() {
   } finally { cacheBusy = false; paintCacheBars(); if (later) scheduleCache(); }
 }
 function paintCacheBars() {
+  wake();
   for (const c of L()) {
     const el = strip.querySelector(`.clip[data-id="${c.id}"]`); if (!el) continue;
     let bar = el.querySelector(".cbar");
@@ -4773,9 +4974,24 @@ function elFor(c) {
   const m = media[c.media]; if (!m || !isMedia(c)) return null;
   const el = document.createElement(c.type === "audio" ? "audio" : "video");
   el.src = m.url; el.playsInline = true; el.preload = "auto"; el.muted = true; el.preservesPitch = false;
+  el._media = c.media; el._url = m.url; el._used = performance.now();
+  el.addEventListener("seeked", wake); el.addEventListener("loadeddata", wake);
   return (els[c.id] = el);
 }
+// Every video player holds a decoder and its buffers. Keep the ones in use plus a few recent ones; hand the rest back.
+const SMALL_DEVICE = matchMedia("(pointer: coarse)").matches || (navigator.deviceMemory || 8) <= 4;
+const MAX_PLAYERS = SMALL_DEVICE ? 4 : 8;
+function releasePlayer(id) { const el = els[id]; if (!el) return; el.pause(); el.removeAttribute("src"); el.load(); delete els[id]; }
+function sweepMemory(live, now) {
+  for (const id in els) { const el = els[id], m = media[el._media]; if (!m || m.url !== el._url) releasePlayer(id); }
+  const spare = Object.keys(els).filter(id => !live.has(id) && now - els[id]._used > 1500).sort((a, b) => els[a]._used - els[b]._used);
+  let over = Object.keys(els).length - MAX_PLAYERS;
+  for (const id of spare) if (over > 0 || now - els[id]._used > 30000) { releasePlayer(id); over--; }
+  for (const id in cache) if (!media[id]) { for (const bmp of cache[id].values()) { bmp.close(); cacheTotal--; } delete cache[id]; }   // footage of a project that was closed
+  for (const id in frameCache) if (!media[id]) delete frameCache[id];
+}
 function setCanvas() {
+  wake(); lastDrawn = -1;
   const k = project.comps[cur], f = +$("#res").value * playScale;
   let W, H;
   if (k.w && k.h) { W = k.w; H = k.h; }
@@ -4799,6 +5015,7 @@ const frameCache = {};
 function syncMedia() {
   const live = new Set();
   syncComp(cur, T, playing ? 1 : 0, live);
+  const now = performance.now(); if (!exporting && now - lastSweep > 1000) { lastSweep = now; sweepMemory(live, now); }
   for (const id in els) if (!live.has(id)) { const el = els[id]; if (!el.paused && !el._preroll) el.pause(); el._preroll = false; if (!live.has(id)) el.muted = true; }
 }
 function syncComp(compId, t, rate, live, audioAllowed = true) {
@@ -4811,7 +5028,9 @@ function syncComp(compId, t, rate, live, audioAllowed = true) {
       if (active) { const target = srcTime(c, local), r = c.remap ? (srcTime(c, local + 0.05) - target) / 0.05 : c.speed; syncComp(c.comp, target, rate * r, live, audioOn); }
       continue;
     }
-    const el = elFor(c); if (!el) continue;
+    const soon = eyeOn && t < c.start && c.start - t < 2;             // only what is on screen, or about to be, gets a player
+    const el = active || soon ? elFor(c) : els[c.id]; if (!el) continue;
+    if (active || soon) el._used = performance.now();
     if (!active) {
       if (eyeOn && t < c.start && c.start - t < 2 && !el.seeking) { if (!el.paused) el.pause(); const first = srcTime(c, 0); if (Math.abs(el.currentTime - first) > 0.05) el.currentTime = first; }
       continue;
@@ -4860,6 +5079,9 @@ function drawLayer(g2, c, local, W, H, depth = 0) {
   g2.scale(s * sx, s * sy);
   const layerAx = v("ax"), layerAy = v("ay");
   g2.translate(-layerAx, -layerAy);                   // anchor point: the pivot for scale and rotation
+  const kept = c.type === "comp" && project.comps[c.comp] && project.comps[c.comp].box, edges = kept && edgeRect(kept, W, H);
+  g2.canvas._box = edges ? { m: g2.getTransform(), r: edges } : null;
+  g2.canvas._m = g2.getTransform();                   // masks are drawn in the layer's own coordinates
   if (sqFx) {
     const inside = c.type === "comp" && project.comps[c.comp] ? project.comps[c.comp].layers.filter(l => l.type === "video" || l.type === "image") : [];
     const mm = media[c.media] || (inside.length === 1 ? media[inside[0].media] : null), sw = mm && mm.w || W, sh = mm && mm.h || H;
@@ -4931,13 +5153,15 @@ function draw() {
   const TT = T >= duration() - 0.001 ? Math.max(0, duration() - 0.001) : T;   // hold the last frame at the very end
   const t0 = performance.now(); renderComp(ctx, cur, TT, W, H, f, 0);
   const ms = performance.now() - t0; frameMs = frameMs * 0.9 + ms * 0.1;
-  frameDraw();
+  frameDraw(); maskDraw();
   if (++frameCount % 15 === 0) { const el = $("#rtime"); if (el) el.innerHTML = `Frame render time: <b>${Math.round(frameMs)}ms</b>`; }
 }
 let frameMs = 0, frameCount = 0;
 function renderComp(g2, compId, t, W, H, f, depth) {
   const comp = project.comps[compId]; if (!comp) return;
   const layers = comp.layers, solo = layers.some(c => c.sw.solo);
+  const own = comp.box && edgeRect(comp.box, W, H);   // a compiled clip's edges: nothing inside spills past them
+  if (own) { g2.save(); g2.setTransform(f, 0, 0, f, 0, 0); g2.beginPath(); g2.rect(W / 2 + own.x, H / 2 + own.y, own.w, own.h); g2.clip(); }
   for (const c of [...layers].reverse()) {             // bottom layer first, top layer drawn last
     if (c.type === "audio" || !c.sw.eye || (solo && !c.sw.solo) || !(t >= c.start && t < c.start + c.dur)) continue;
     const local = fxLocal(c, t - c.start), post = hasPost(c), adj = c.type === "adjust", mixed = adj || !!(c.blend && c.blend !== "normal");
@@ -4963,7 +5187,14 @@ function renderComp(g2, compId, t, W, H, f, depth) {
     if (post) applyPost(off, c, local, f);
     composite(g2, off, c, local, depth);
   }
+  if (own) g2.restore();
 }
+// Paused, the picture only changes after an edit, a touch or a finished seek. Redrawing a heavy comp 60 times a second
+// anyway keeps an ordinary graphics chip flat out, so rest between redraws, and almost stop when nothing is happening.
+function paintDue(now) { const gap = now - woke > 1200 ? Math.max(500, frameMs * 5) : frameMs > 20 ? frameMs * 1.5 : 0; return now - lastPaint >= gap; }
+for (const type of ["pointerdown", "pointerup", "keydown", "keyup", "input", "change", "wheel", "click", "drop"]) addEventListener(type, wake, { capture: true, passive: true });
+addEventListener("pointermove", e => { if (e.buttons) wake(); }, { capture: true, passive: true });
+addEventListener("resize", wake);
 let last = performance.now();
 function loop(now) {
   const dt = (now - last) / 1000; last = now;
@@ -4977,7 +5208,8 @@ function loop(now) {
   if (!exporting) {
     const fi = Math.floor(T * FPS + 1e-3);
     if (playing && frameMs > 12 && fi === lastDrawn) syncMedia();   // heavy comp: don't render the same frame twice
-    else { draw(); lastDrawn = fi; }
+    else if (playing || fi !== lastDrawn || paintDue(now)) { draw(); lastDrawn = fi; lastPaint = now; }
+    else syncMedia();
     if (playing) {                                       // still too heavy: lower the preview resolution until pause
       slowFrames = frameMs > 30 ? slowFrames + 1 : 0;
       if (slowFrames > 20 && playScale > 0.45) { playScale *= 0.7; slowFrames = 0; frameMs = 16; setCanvas(); toast("Preview resolution lowered for smoother playback"); }
