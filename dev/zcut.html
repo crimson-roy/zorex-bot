@@ -1169,7 +1169,7 @@ function zcmTile(src, wx, wy, key) {
 }
 function zcmMatrix(v, f, w, h) {
   // screen-space transform about the frame centre: scale 1/zdist (Z Dist < 1 = closer/zoom in), rotate, shift
-  const s = 1 / Math.max(0.02, v.zdist), r = v.rot * Math.PI / 180, c = Math.cos(r) * s, sn = Math.sin(r) * s, cx = w / 2, cy = h / 2;
+  const s = 1 / Math.max(0.02, v.zdist), r = v.rot * Math.PI / 180, c = Math.cos(r) * s, sn = Math.sin(r) * s, cx = w / 2 + (v.cx || 0) * f, cy = h / 2 + (v.cy || 0) * f;   // zoom and rotation pivot on the anchor point
   return [c, sn, -sn, c, cx + v.sx * f - (c * cx - sn * cy), cy + v.sy * f - (sn * cx + c * cy)];
 }
 const zcmMul = (A, B) => [A[0] * B[0] + A[2] * B[1], A[1] * B[0] + A[3] * B[1], A[0] * B[2] + A[2] * B[3], A[1] * B[2] + A[3] * B[3], A[0] * B[4] + A[2] * B[5] + A[4], A[1] * B[4] + A[3] * B[5] + A[5]];
@@ -1221,7 +1221,9 @@ Object.assign(FX, {
     ["sshift", "Shutter Shift", -1, 1, 0, ""],
     ["bias", "Exposure Bias", 0, 1, 0.5, ""],
     ["bright", "Brightness", 0, 10, 1, ""],
-    ["quality", "Max Samples", 2, 64, 32, ""]
+    ["quality", "Max Samples", 2, 64, 32, ""],
+    ["cx", "Anchor X", -4000, 4000, 0, "px"],
+    ["cy", "Anchor Y", -4000, 4000, 0, "px"]
   ], post: (cnv, v, f, c, l, inst) => withinEdges(cnv, part => fxCurveMotion(part, v, f, c, l, inst)) }
 });
 // ---------------- Z_FlameAura: flame-shaped edge glow around a cut-out subject, kept behind it ----------------
@@ -1855,12 +1857,20 @@ function edgeRect(b, W, H) {   // {ar, s, dx, dy}: footage shape, resting scale 
   return x1 - x0 < 1 || y1 - y0 < 1 || (x1 - x0 > W - 1 && y1 - y0 > H - 1) ? null : { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
 }
 // where a clip rests when it is not zooming: its footage shape, moved by its still position and its smallest scale
-function restingShape(c) {
-  const m = media[c.media];
-  const shape = c.type === "comp" ? project.comps[c.comp] && project.comps[c.comp].box : (c.type === "video" || c.type === "image") && m && m.w && m.h ? { ar: m.w / m.h, s: 1, dx: 0, dy: 0 } : null;
+function footageShape(c, depth) {
+  if (c.type === "video" || c.type === "image") { const m = media[c.media]; return m && m.w && m.h ? { ar: m.w / m.h, s: 1, dx: 0, dy: 0 } : null; }
+  const k = c.type === "comp" && depth < 8 && project.comps[c.comp]; if (!k) return null;
+  if (k.box) return k.box;
+  // a comp with no saved edges (compiled earlier, or put together by hand): its pictures give them, if they all agree
+  const seen = k.layers.filter(l => (l.type === "video" || l.type === "image" || l.type === "comp") && l.sw.eye).map(l => restingShape(l, depth + 1));
+  return seen.length && seen.every(b => b && ["ar", "s", "dx", "dy"].every(p => Math.abs(b[p] - seen[0][p]) < 0.01)) ? seen[0] : null;
+}
+function restingShape(c, depth = 0) {
+  const shape = footageShape(c, depth);
   if (!shape) return null;
   const still = k => c.props[k] ? c.props[k].v : DEF[k], keys = k => c.props[k] && c.props[k].keys.length ? c.props[k].keys.map(q => q.v) : null;
-  if (["rot", "ax", "ay"].some(k => keys(k) || still(k))) return null;
+  if (["ax", "ay"].some(k => keys(k) || still(k))) return null;
+  if (keys("rot") ? !keys("rot").some(v => Math.abs(v % 360) < 0.5) : still("rot") % 360) return null;   // a spin that comes to rest upright happens inside the edges; a turned clip has none
   const sk = keys("scale"), s = (sk ? Math.min(...sk) : still("scale")) / 100;
   if (sk && Math.min(...sk) < Math.max(...sk) / 2) return null;        // a pop-in from nothing has no resting size
   if ((keys("x") || keys("y")) && !(sk && Math.max(...sk) > Math.min(...sk))) return null;   // a slide moves the edges on purpose
@@ -1995,6 +2005,7 @@ function ecHTML() {
     const d = FX[inst.type]; if (!d) return "";
     return `<div class="ecfx${inst.on ? "" : " off"}" data-inst="${inst.id}"><div class="echead"><button class="ecbtn${inst.on ? " on" : ""}" data-ec="on" aria-label="Effect on or off">fx</button><b>${d.name}</b><button class="ecbtn" data-ec="up" aria-label="Move up">↑</button><button class="ecbtn" data-ec="down" aria-label="Move down">↓</button><button class="ecbtn" data-ec="copy" aria-label="Copy effect" title="Copy effect">⎘</button><button class="ecbtn" data-ec="dup" aria-label="Duplicate effect" title="Duplicate effect">⧉</button><button class="ecbtn" data-ec="reset" aria-label="Reset">⟲</button><button class="ecbtn" data-ec="del" aria-label="Delete effect">✕</button></div>` +
       (inst.type === "mask" ? `<div class="chips"><button class="btn" data-maskedit>Edit on screen</button></div>` : "") +
+      (d.p.some(p => p[0] === "cx") && d.p.some(p => p[0] === "cy") ? `<div class="chips"><button class="btn" data-ptedit>Move ${inst.type === "zcurvemotion" ? "anchor" : "centre"} on screen</button></div>` : "") +
       (d.colors || []).map(([k, label]) => `<div class="ecrow"><span></span><span>${label}</span><input type="color" data-eccol="${k}" value="${colOf(inst, k)}" aria-label="${label}"></div>`).join("") +
       d.p.map(p => { const k = fxKey(inst, p[0]), pp = c.props[k], val = valueAt(c, k, localT(c)); return `<div class="ecrow" data-k="${k}"><button class="lw${pp && pp.keys.length ? " on" : ""}" data-ecw aria-label="Animate ${p[1]}"><svg class="i"><use href="#i-watch"/></svg></button><span>${esc(cleanLabel(p[1]))}</span><span class="ecnav"><button data-ecnav="prev" aria-label="Previous keyframe">◀</button><button class="eckey${keyHere(c, k) ? " has" : ""}" data-eck aria-label="Add or remove keyframe"><svg class="i"><use href="#i-key"/></svg></button><button data-ecnav="next" aria-label="Next keyframe">▶</button></span><output>${fmtVal(val, p)}</output>${isToggleP(p) ? `<label class="ecchk"><input type="checkbox" data-ecc ${val >= 0.5 ? "checked" : ""} aria-label="${esc(cleanLabel(p[1]))}"><span></span></label>` : choiceOpts(p) ? `<select class="ecsel" data-ecs aria-label="${esc(cleanLabel(p[1]))}">${choiceOpts(p).map(o => `<option value="${o[0]}"${Math.round(val) === o[0] ? " selected" : ""}>${o[1]}</option>`).join("")}</select>` : `<input type="range" min="${p[2]}" max="${p[3]}" step="${p[3] - p[2] > 20 ? 1 : 0.01}" value="${val}" data-ecr aria-label="${p[1]}">`}</div>`; }).join("") + `</div>`;
   }).join("");
@@ -2019,6 +2030,7 @@ const ecClick = e => {
   if (e.target.closest('#eclist [data-act="savepreset"]')) return openSavePreset();
   const ec = e.target.closest("[data-ec]"), inst = e.target.closest("[data-inst]");
   if (e.target.closest("[data-maskedit]") && inst) return maskEdit(inst.dataset.inst);
+  if (e.target.closest("[data-ptedit]") && inst) return pointEdit(inst.dataset.inst);
   const fxclip = e.target.closest("[data-fxclip]"); if (fxclip) return fxclip.dataset.fxclip === "paste" ? fxPaste() : fxCopy(sel());
   if (ec && inst) return ec.dataset.ec === "copy" ? fxCopy(sel(), inst.dataset.inst) : effectOp(sel(), ec.dataset.ec, inst.dataset.inst);
   const row = e.target.closest(".ecrow[data-k]"), c = sel(); if (!row || !c) return;
@@ -3878,7 +3890,7 @@ function maskEdit(id) {
     removeEventListener("keydown", mk.keys, true); mk.el.remove(); mk = null; if (!id) return render();
   }
   const c = sel(); if (!id || !c) return;
-  if (frm) frameMode(false); if (playing) setPlaying(false); closeSheet(); if (typeof closeAdjustSheet === "function") closeAdjustSheet();
+  if (frm) frameMode(false); if (pt) pointEdit(null); if (playing) setPlaying(false); closeSheet(); if (typeof closeAdjustSheet === "function") closeAdjustSheet();
   const el = document.createElement("div"); el.className = "frm mkw";
   el.innerHTML = `<canvas class="frm-cv" aria-label="Edit the mask on the picture"></canvas><div class="frm-bar"><button data-mk="mode"></button><button data-mk="invert">Invert</button><button data-mk="soft-">Feather −</button><button data-mk="soft+">Feather +</button><button data-mk="key">◆ Keyframe</button><button data-mk="point">Undo point</button><button data-mk="close">Close shape</button><button data-mk="new">＋ Mask</button><button data-mk="del">Delete</button><button data-mk="done" class="on">Done</button></div>`;
   $(".monitor").appendChild(el); mk = { el, cv: el.querySelector("canvas"), id, layer: c.id };
@@ -3929,6 +3941,52 @@ function maskEdit(id) {
   const up = () => { if (g) { g = null; render(); refreshSheet(); } };
   mk.cv.addEventListener("pointerup", up); mk.cv.addEventListener("pointercancel", up);
 }
+// drag the anchor / centre of an effect straight on the picture
+let pt = null;
+function pointEdit(id) {
+  if (pt) { removeEventListener("keydown", pt.keys, true); pt.el.remove(); pt = null; if (!id) return render(); }
+  const c = sel(); if (!id || !c) return;
+  if (frm) frameMode(false); if (mk) maskEdit(null); if (playing) setPlaying(false); closeSheet(); if (typeof closeAdjustSheet === "function") closeAdjustSheet();
+  const el = document.createElement("div"); el.className = "frm";
+  el.innerHTML = `<canvas class="frm-cv" aria-label="Drag to place the anchor point"></canvas><div class="frm-bar"><button data-pt="key">◆ Keyframe</button><button data-pt="reset">Centre it</button><button data-pt="done" class="on">Done</button></div>`;
+  $(".monitor").appendChild(el); pt = { el, cv: el.querySelector("canvas"), id, layer: c.id };
+  pt.keys = e => { if (e.key === "Escape") { e.stopPropagation(); pointEdit(null); } }; addEventListener("keydown", pt.keys, true);
+  el.querySelector(".frm-bar").addEventListener("click", e => {
+    const b = e.target.closest("[data-pt]"), n = pointNow(); if (!b) return; if (b.dataset.pt === "done" || !n) return pointEdit(null);
+    commit();
+    for (const p of ["cx", "cy"]) { const k = fxKey(n.inst, p); if (b.dataset.pt === "reset") setValue(n.c, k, 0); else { const pp = prop(n.c, k); if (!pp.keys.length) toggleWatch(n.c, k); else if (!keyHere(n.c, k)) toggleKeyHere(n.c, k); } }
+    if (b.dataset.pt === "key") { if (!n.c.open) n.c.open = 1; toast("Anchor keyframed here. Move the playhead, then drag it"); }
+    render();
+  });
+  let down = false, done = false;
+  const move = e => {
+    const n = pointNow(); if (!down || !n) return; if (!done) { commit(); done = true; }
+    const r = pt.cv.getBoundingClientRect();
+    setValue(n.c, fxKey(n.inst, "cx"), Math.round((e.clientX - r.left - n.base[0]) / n.k)); setValue(n.c, fxKey(n.inst, "cy"), Math.round((e.clientY - r.top - n.base[1]) / n.k));
+    frameRenderSoon();
+  };
+  pt.cv.addEventListener("pointerdown", e => { e.preventDefault(); pt.cv.setPointerCapture(e.pointerId); down = true; done = false; move(e); });
+  pt.cv.addEventListener("pointermove", move);
+  const up = () => { if (down) { down = false; render(); refreshSheet(); } };
+  pt.cv.addEventListener("pointerup", up); pt.cv.addEventListener("pointercancel", up);
+  render(); toast("Drag on the picture to place the anchor point");
+}
+function pointNow() {
+  if (!pt) return null; const c = sel(); if (!c || c.id !== pt.layer) return null;
+  const inst = (c.fx || []).find(i => i.id === pt.id); if (!inst) return null;
+  const b = clipBox(c, pt.el), kept = inst.type === "zcurvemotion" && c.type === "comp" && project.comps[c.comp] && project.comps[c.comp].box, r = kept && edgeRect(kept, +cv.dataset.w, +cv.dataset.h);
+  const mon = cv.getBoundingClientRect(), o = pt.el.getBoundingClientRect();
+  const base = r ? b.to(r.x + r.w / 2, r.y + r.h / 2) : [mon.left - o.left + mon.width / 2, mon.top - o.top + mon.height / 2];
+  return { c, inst, base, k: b.k, v: fxVals(c, inst, fxLocal(c, clamp(T - c.start, 0, c.dur))) };
+}
+function pointDraw() {
+  if (!pt) return; const n = pointNow(); if (!n) return pointEdit(null);
+  const cn = pt.cv, w = pt.el.clientWidth, h = pt.el.clientHeight, dpr = devicePixelRatio || 1;
+  if (cn.width !== Math.round(w * dpr) || cn.height !== Math.round(h * dpr)) { cn.width = Math.round(w * dpr); cn.height = Math.round(h * dpr); }
+  const g2 = cn.getContext("2d"); g2.setTransform(dpr, 0, 0, dpr, 0, 0); g2.clearRect(0, 0, w, h);
+  const x = n.base[0] + n.v.cx * n.k, y = n.base[1] + n.v.cy * n.k;
+  for (const [col, lw] of [["#000", 4], ["#3fd0ff", 2]]) { g2.strokeStyle = col; g2.lineWidth = lw; g2.beginPath(); g2.arc(x, y, 9, 0, 7); g2.moveTo(x - 17, y); g2.lineTo(x + 17, y); g2.moveTo(x, y - 17); g2.lineTo(x, y + 17); g2.stroke(); }
+}
 function maskDraw() {
   if (!mk) return; const n = maskNow(); if (!n) return maskEdit(null);
   const cn = mk.cv, w = mk.el.clientWidth, h = mk.el.clientHeight, dpr = devicePixelRatio || 1;
@@ -3961,6 +4019,7 @@ function frameMode(on) {
   if (!on) { if (frm) { frm.el.remove(); frm = null; render(); } return; }
   if (frm) return;
   if (mk) maskEdit(null);
+  if (pt) pointEdit(null);
   const el = document.createElement("div"); el.className = "frm";
   el.innerHTML = `<canvas class="frm-cv" aria-label="Drag to move a clip, pinch or drag a corner to resize"></canvas><div class="frm-bar"><button data-frm="fit">Fit</button><button data-frm="fill">Fill</button><button data-frm="fitall">Fit all</button><button data-frm="fillall">Fill all</button><button data-frm="reset">Reset</button><button data-frm="done" class="on">Done</button></div>`;
   $(".monitor").appendChild(el); frm = { el, cv: el.querySelector("canvas") };
@@ -4029,7 +4088,7 @@ function applySizes() {
   app.classList.toggle("slim", !!sizes.layers && innerWidth >= 760 && sizes.layers < 236);   // narrow layer column: keep eye, sound and name
 }
 let sizeRaf = 0;
-function resized() { if (!sizeRaf) sizeRaf = requestAnimationFrame(() => { sizeRaf = 0; applySizes(); fitCanvas(); placeBlade(); if (graphOn) drawGraph(); if (typeof zsPlace === "function") zsPlace(); frameDraw(); maskDraw(); flowRefresh(); }); }
+function resized() { if (!sizeRaf) sizeRaf = requestAnimationFrame(() => { sizeRaf = 0; applySizes(); fitCanvas(); placeBlade(); if (graphOn) drawGraph(); if (typeof zsPlace === "function") zsPlace(); frameDraw(); maskDraw(); pointDraw(); flowRefresh(); }); }
 document.querySelectorAll("[data-split]").forEach(h => {
   const key = h.dataset.split;
   h.addEventListener("pointerdown", e => {
@@ -5153,7 +5212,7 @@ function draw() {
   const TT = T >= duration() - 0.001 ? Math.max(0, duration() - 0.001) : T;   // hold the last frame at the very end
   const t0 = performance.now(); renderComp(ctx, cur, TT, W, H, f, 0);
   const ms = performance.now() - t0; frameMs = frameMs * 0.9 + ms * 0.1;
-  frameDraw(); maskDraw();
+  frameDraw(); maskDraw(); pointDraw();
   if (++frameCount % 15 === 0) { const el = $("#rtime"); if (el) el.innerHTML = `Frame render time: <b>${Math.round(frameMs)}ms</b>`; }
 }
 let frameMs = 0, frameCount = 0;
