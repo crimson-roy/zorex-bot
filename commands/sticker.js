@@ -65,9 +65,14 @@ async function getQuotedMedia(msg) {
         msg.message?.videoMessage?.contextInfo ||
         msg.message?.stickerMessage?.contextInfo;
 
-    const quoted = context?.quotedMessage;
+    let quoted = context?.quotedMessage;
 
     if (!quoted) return null;
+
+    // A sound sticker is a sticker inside audioStickerMessage.
+    if (!quoted.stickerMessage && quoted.audioStickerMessage?.message?.stickerMessage) {
+        quoted = quoted.audioStickerMessage.message;
+    }
 
     let kind = null;
     let mimeType = null;
@@ -101,10 +106,20 @@ async function getQuotedMedia(msg) {
     const buffer =
         await downloadMediaMessage(fakeMsg, 'buffer', {});
 
+    // Sound stickers carry their audio as a second media file.
+    const stickerAudio =
+        kind === 'sticker'
+            ? quoted.stickerMessage.audioMessage
+            : null;
+
     return {
         kind,
         mimeType,
-        buffer
+        buffer,
+        audio:
+            stickerAudio
+                ? { ...fakeMsg, message: { audioMessage: stickerAudio } }
+                : null
     };
 }
 
@@ -988,6 +1003,56 @@ async function stickerToImage(buffer) {
         .toBuffer();
 }
 
+// Exact length of an Ogg/Opus file in seconds (0 if unknown).
+function oggOpusExactSeconds(buffer) {
+    const page = buffer.lastIndexOf('OggS');
+    const head = buffer.indexOf('OpusHead');
+
+    if (page < 0 || page + 14 > buffer.length) return 0;
+
+    const preSkip = head >= 0 ? buffer.readUInt16LE(head + 10) : 0;
+
+    return Math.max(0, (Number(buffer.readBigUInt64LE(page + 6)) - preSkip) / 48000);
+}
+
+// Adds a sound sticker's audio to the silent video. The animation loops for
+// as long as the audio plays, like it does in WhatsApp.
+async function addStickerAudio(videoBuffer, audioBuffer) {
+    const video = tempPath('.mp4', 'tovid-video');
+    const audio = tempPath('.ogg', 'tovid-audio');
+    const output = tempPath('.mp4', 'tovid-out');
+
+    fs.writeFileSync(video, videoBuffer);
+    fs.writeFileSync(audio, audioBuffer);
+
+    const seconds = oggOpusExactSeconds(audioBuffer);
+
+    try {
+        await runFFmpeg([
+            '-y',
+            '-stream_loop', '-1',
+            '-i', video,
+            '-i', audio,
+            '-map', '0:v:0',
+            '-map', '1:a:0',
+            ...(seconds > 0 ? ['-t', seconds.toFixed(3)] : ['-shortest']),
+            '-c:v', 'libx264',
+            '-preset', 'veryfast',
+            '-crf', '23',
+            '-pix_fmt', 'yuv420p',
+            '-c:a', 'aac',
+            '-b:a', '128k',
+            '-movflags', '+faststart',
+            '-loglevel', 'error',
+            output
+        ]);
+
+        return fs.readFileSync(output);
+    } finally {
+        cleanup(video, audio, output);
+    }
+}
+
 async function stickerToVideo(buffer) {
     const input = tempPath('.webp', 'sticker-in');
     const output = tempPath('.mp4', 'video-out');
@@ -1350,8 +1415,24 @@ async function stickerCommands(sock, msg, text) {
                 );
             }
 
-            const videoBuffer =
+            let videoBuffer =
                 await stickerToVideo(media.buffer);
+
+            if (media.audio) {
+                try {
+                    const { downloadMediaMessage } =
+                        await import('@whiskeysockets/baileys');
+
+                    const audioBuffer =
+                        await downloadMediaMessage(media.audio, 'buffer', {});
+
+                    videoBuffer =
+                        await addStickerAudio(videoBuffer, audioBuffer);
+                } catch (err) {
+                    // Still send the video, just without sound.
+                    console.error('[sticker tools] sound sticker audio failed:', err.message);
+                }
+            }
 
             return sock.sendMessage(
                 chatId,
