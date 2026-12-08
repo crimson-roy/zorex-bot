@@ -6,7 +6,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const sharp = require('sharp');
-const { sendSoundSticker } = require('../lib/soundSticker');
+const { sendSoundSticker, soundStickerAudio } = require('../lib/soundSticker');
 
 const TEMP_DIR = path.join(os.tmpdir(), 'zorex-sticker-tools');
 
@@ -119,7 +119,9 @@ async function getQuotedMedia(msg) {
         audio:
             stickerAudio
                 ? { ...fakeMsg, message: { audioMessage: stickerAudio } }
-                : null
+                : kind === 'sticker'
+                    ? soundStickerAudio(context.stanzaId)
+                    : null
     };
 }
 

@@ -166,6 +166,7 @@ const { teachCommand } = require("./commands/teach");
 const { deleteCommand } = require("./commands/delete");
 const { antilinkCommand, setWarningsCommand, resetWarningsCommand, checkAntilink } = require("./commands/antilink");
 const { hidetagCommand, hidetextCommand } = require("./commands/hidetag");
+const { rememberSoundSticker } = require("./lib/soundSticker");
 
 // Group-wide @everyone tag — doesn't require the bot to be an admin.
 const { tagAllCommand } = require("./commands/tagall");
@@ -652,6 +653,9 @@ startJobResignationProcessor(sock);
         const msg = messages[0];
 
         if (!msg.message) return;
+
+        // Keep sound sticker audio for .tovid (WhatsApp leaves it out of replies).
+        rememberSoundSticker(msg);
 
         // Ignore anything that isn't a live, real-time message —
         // history sync replays come through with a different type
