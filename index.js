@@ -458,6 +458,23 @@ async function startBot() {
     syncFullHistory: false
 });
 
+    // HOTFIX (Baileys 7.0.0, upstream #2858): ack top-level <status> stanzas and
+    // otherwise ignore them. Remove when moving to Baileys 7.0.1 or later.
+    let statusAckSeen = false;
+
+    sock.ws.on("CB:status", (node) => {
+        sock.sendMessageAck(node)
+            .then(() => {
+                if (!statusAckSeen) {
+                    console.log("[status-ack] handler active");
+                    statusAckSeen = true;
+                }
+            })
+            .catch(() => {
+                console.error("[status-ack] failed to acknowledge status stanza");
+            });
+    });
+
 
     sock.ev.on(
         "creds.update",
