@@ -58,6 +58,21 @@ async function main() {
         assert.equal(status.status, 200);
         assert.equal((await status.json()).connected, false);
 
+        // editor round trip: a wrong-name error must reach the AI with did_you_mean
+        const auth = { Authorization: "Bearer " + key, "Content-Type": "application/json" };
+        const nextPromise = fetch(base + "/api/zcut/editor/next?wait=5", { headers: auth }).then(r => r.json());
+        await new Promise(resolve => setTimeout(resolve, 150));
+        const runPromise = fetch(base + "/api/zcut/run", { method: "POST", headers: auth, body: JSON.stringify({ command: "setEfect", args: {} }) });
+        const next = await nextPromise;
+        assert.ok(next.job, "the editor should receive the job");
+        await fetch(base + "/api/zcut/editor/done", { method: "POST", headers: auth, body: JSON.stringify({ id: next.job.id, ok: false, error: "no such command 'setEfect'. Did you mean: setEffect?", did_you_mean: ["setEffect"] }) });
+        const run = await runPromise;
+        assert.equal(run.status, 422);
+        const runBody = await run.json();
+        assert.deepEqual(runBody.did_you_mean, ["setEffect"]);
+        assert.equal(runBody.check_with, "help");
+        assert.match(await (await fetch(base + "/api/zcut/guide")).text(), /ping[\s\S]*getGraph/);
+
         const unauthorized = await fetch(base + "/api/zcut/state");
         assert.equal(unauthorized.status, 401);
 

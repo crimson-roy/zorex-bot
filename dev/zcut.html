@@ -3248,7 +3248,7 @@ async function bridgeUpload(blob, name) { const r = await bridgeFetch("/api/zcut
 const nextFrame = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
 async function bridgeJob(job) {
   if (job.kind === "run") return await ZCut.run(job.cmd, job.args || {});
-  if (job.kind === "commands") { const out = []; for (const st of job.commands || []) { const name = st.command || st.cmd, args = st.args || {}; try { out.push({ command: name, ok: true, result: jsonSafe(await ZCut.run(name, args)) }); } catch (err) { out.push({ command: name, ok: false, error: err.message }); throw Object.assign(new Error(`Step ${out.length} (${name}) failed: ${err.message}`), { partial: out }); } } return out; }
+  if (job.kind === "commands") { const out = []; for (const st of job.commands || []) { const name = st.command || st.cmd, args = st.args || {}; try { out.push({ command: name, ok: true, result: jsonSafe(await ZCut.run(name, args)) }); } catch (err) { out.push({ command: name, ok: false, error: err.message, ...errHint(err) }); throw Object.assign(new Error(`Step ${out.length} (${name}) failed: ${err.message}`), { partial: out, didYouMean: err.didYouMean }); } } return out; }
   if (job.kind === "script") { const lines = []; const r = await runScript(job.code, (...a) => lines.push(a.map(x => typeof x === "string" ? x : JSON.stringify(x)).join(" "))); return { result: jsonSafe(r), log: lines }; }
   if (job.kind === "state") return ZCut.state();
   if (job.kind === "help") return ZCut.help();
@@ -3288,7 +3288,7 @@ async function bridgeLoop() {
       bridge.jobs++; bridge.last = job.kind + (job.cmd ? " " + job.cmd : ""); setBridgeStatus("working");
       let reply;
       try { const res = await bridgeJob(job); reply = job.kind === "script" ? { id: job.id, ok: true, result: res.result, log: res.log } : { id: job.id, ok: true, result: jsonSafe(res) }; render(); }
-      catch (err) { reply = { id: job.id, ok: false, error: err.message || String(err), result: err.partial ? jsonSafe(err.partial) : undefined }; }
+      catch (err) { reply = { id: job.id, ok: false, error: err.message || String(err), ...errHint(err), result: err.partial ? jsonSafe(err.partial) : undefined }; }
       await bridgeFetch("/api/zcut/editor/done", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(reply) });
       setBridgeStatus("linked");
     } catch (err) { fails++; setBridgeStatus("retrying"); await new Promise(r => setTimeout(r, Math.min(15000, 1000 * 2 ** Math.min(fails, 4)))); }
@@ -5350,6 +5350,65 @@ document.addEventListener("pointerdown", hideTip, true);
 // ---------- AI control: every editor action as a command (for Ari) ----------
 // window.ZCut.run("split", { layer: "<id>", time: 2.5 }) · window.ZCut.state() · window.ZCut.commands()
 // Inside an iframe: postMessage({ zcut: "split", args: {...}, id: 1 }) → replies { zcutReply: 1, ok, result }
+// <graphcmds>
+// Graph workflow for AI: read keyframes + curves, edit single keys, save named curves. Every input is checked and errors say what is wrong.
+const CURVE_LIMITS = { x: [0, 1], y: [-3, 4] }, EASE_NAMES = { linear: "linear", ease: "ease", easy: "ease", hold: "hold" };
+function parseCurve(v) {
+  const all = allCurves();
+  if (typeof v === "string") { if (!all[v]) throw unknownName("curve", v, Object.keys(all)); return all[v].slice(); }
+  if (!Array.isArray(v) || v.length !== 4 || v.some(n => typeof n !== "number" || !isFinite(n))) throw new Error("curve must be a saved curve name or four numbers [x1,y1,x2,y2]");
+  const [x1, y1, x2, y2] = v;
+  for (const [n, x] of [["x1", x1], ["x2", x2]]) if (x < CURVE_LIMITS.x[0] || x > CURVE_LIMITS.x[1]) throw new Error(`curve ${n} is ${x}: x values must be between 0 and 1`);
+  for (const [n, y] of [["y1", y1], ["y2", y2]]) if (y < CURVE_LIMITS.y[0] || y > CURVE_LIMITS.y[1]) throw new Error(`curve ${n} is ${y}: y values must be between ${CURVE_LIMITS.y[0]} and ${CURVE_LIMITS.y[1]} (outside 0-1 gives overshoot)`);
+  return v.map(n => +n.toFixed(3));
+}
+function keyAt(c, name, time) {
+  needProp(c, name); const p = c.props[name];
+  if (!p || !p.keys.length) throw new Error(`${name} has no keyframes on this layer. Use addKey first.`);
+  if (time === undefined) throw new Error("time is required: the comp time of the keyframe. Keyframes are at: " + p.keys.map(q => +(c.start + q.t).toFixed(3)).join(", "));
+  const t = parseTime(time) - c.start, k = p.keys.find(q => near(q.t, t));
+  if (!k) throw new Error(`no keyframe at ${time} on ${name}. Keyframes are at: ${p.keys.map(q => +(c.start + q.t).toFixed(3)).join(", ")}`);
+  return [p, k];
+}
+const keyInfo = (c, p, i) => { const k = p.keys[i], n = p.keys[i + 1]; return { time: +(c.start + k.t).toFixed(3), value: k.v, ease: k.ease, curve: n ? segCurve(k, n).map(x => +x.toFixed(3)) : null, customCurve: !!k.curve }; };
+const graphOf = (c, name, samples) => {
+  const p = c.props[name], out = { prop: name, keys: p.keys.map((_, i) => keyInfo(c, p, i)) };
+  if (samples > 1 && p.keys.length > 1) { const a = p.keys[0].t, b = p.keys[p.keys.length - 1].t; out.samples = Array.from({ length: samples }, (_, i) => { const t = a + (b - a) * i / (samples - 1); return [+(c.start + t).toFixed(3), +valueAt(c, name, t).toFixed(4)]; }); }
+  return out;
+};
+// </graphcmds>
+// <didyoumean>
+// Unknown names get nearest-match suggestions instead of the full list (the full list stays in help).
+function suggest(name, options, max = 3) {
+  const norm = x => String(x == null ? "" : x).toLowerCase().replace(/[^a-z0-9]/g, "");
+  const q = norm(name); if (!q) return [];
+  const lev = (a, b) => { const d = Array.from({ length: b.length + 1 }, (_, j) => j); for (let i = 1; i <= a.length; i++) { let prev = d[0]; d[0] = i; for (let j = 1; j <= b.length; j++) { const t = d[j]; d[j] = Math.min(d[j] + 1, d[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1)); prev = t; } } return d[b.length]; };
+  const best = new Map();
+  for (const opt of options) {
+    const key = Array.isArray(opt) ? opt[0] : opt, labels = Array.isArray(opt) ? opt : [opt];
+    for (const label of labels) {
+      const n = norm(label); if (!n) continue; let score = null;
+      if (n === q) score = 0;
+      else if (q.length >= 3 && n.length >= 3 && (n.includes(q) || q.includes(n))) score = 1;
+      else { const d = lev(q, n); if (d <= Math.max(1, Math.floor(Math.max(q.length, n.length) * 0.34))) score = 2 + d; }
+      if (score !== null && (!best.has(key) || score < best.get(key))) best.set(key, score);
+    }
+  }
+  return [...best].sort((a, b) => a[1] - b[1] || String(a[0]).localeCompare(String(b[0]))).slice(0, max).map(x => x[0]);
+}
+function unknownName(kind, name, options, extra) {
+  const hits = suggest(name, options), err = new Error(`no such ${kind} '${name}'` + (hits.length ? `. Did you mean: ${hits.join(", ")}?` : ".") + (extra ? " " + extra : " Run help for the full list.") );
+  err.didYouMean = hits; return err;
+}
+const errHint = err => err && err.didYouMean ? { did_you_mean: err.didYouMean, check_with: "help" } : {};
+const fxOptions = () => Object.entries(FX).map(([id, d]) => [id, d.name]);
+const propOptions = c => [...new Set([...Object.keys(PDEF).filter(k => !k.startsWith("fx:")), ...Object.keys(c ? c.props : {})])];
+function needProp(c, name) { if (!name || !(PDEF[name] || (c && c.props[name]))) throw unknownName("property", name, propOptions(c), "Run help for the property names."); }
+function needEffectOn(c, which) {
+  const inst = (c.fx || []).find(i => i.id === which || i.type === which); if (inst) return inst;
+  throw unknownName("effect on this layer", which, (c.fx || []).map(i => [i.type, i.id, FX[i.type] ? FX[i.type].name : i.type]), (c.fx || []).length ? "Effects here: " + c.fx.map(i => i.type).join(", ") + "." : "This layer has no effects.");
+}
+// </didyoumean>
 const pick = a => { const ids = a.layers || (a.layer ? [a.layer] : null); if (ids) { const found = ids.map(findClip).filter(Boolean); if (!found.length) throw new Error("No such layer in the open comp"); selected = found.length === 1 ? found[0].id : null; multi = new Set(found.length > 1 ? found.map(c => c.id) : []); selKeys.clear(); } return targets(); };
 const atTime = a => { if (a.time !== undefined) seek(parseTime(a.time)); };
 const CMD = {
@@ -5370,23 +5429,45 @@ const CMD = {
   move: a => { const [c] = pick(a); commit(); if (a.start !== undefined) c.start = Math.max(0, parseTime(a.start)); if (a.index !== undefined) { L().splice(L().indexOf(c), 1); L().splice(clamp(+a.index, 0, L().length), 0, c); } render(); },
   speed: a => { const [c] = pick(a); commit(); setSpeed(c, clamp(+a.speed, 0.1, 10)); render(); },
   remap: a => { const [c] = pick(a); commit(); if (a.preset === "off") { c.in = srcTime(c, 0); c.remap = false; delete c.props.remap; } else { enableRemap(c); atTime(a); if (a.preset) remapPreset(c, a.preset); } if (!c.open) c.open = 1; render(); },
-  setProp: a => { const [c] = pick(a); if (!PDEF[a.prop]) throw new Error("Unknown property " + a.prop); commit(); atTime(a); if (a.keyframe && !prop(c, a.prop).keys.length) toggleWatch(c, a.prop); setValue(c, a.prop, +a.value); render(); refreshSheet(); },
-  addKey: a => { const [c] = pick(a); commit(); const p = prop(c, a.prop), t = +clamp(parseTime(a.time) - c.start, 0, c.dur).toFixed(3); let k = p.keys.find(q => near(q.t, t)); if (!k) { k = { t, v: a.value ?? valueAt(c, a.prop, t), ease: a.ease || "linear" }; p.keys.push(k); p.keys.sort((x, y) => x.t - y.t); } else { if (a.value !== undefined) k.v = +a.value; if (a.ease) k.ease = a.ease; } if (a.prop === "remap") c.remap = true; if (!c.open) c.open = 1; render(); },
+  setProp: a => { const [c] = pick(a); needProp(c, a.prop); commit(); atTime(a); if (a.keyframe && !prop(c, a.prop).keys.length) toggleWatch(c, a.prop); setValue(c, a.prop, +a.value); render(); refreshSheet(); },
+  addKey: a => { const [c] = pick(a); needProp(c, a.prop); commit(); const p = prop(c, a.prop), t = +clamp(parseTime(a.time) - c.start, 0, c.dur).toFixed(3); let k = p.keys.find(q => near(q.t, t)); if (!k) { k = { t, v: a.value ?? valueAt(c, a.prop, t), ease: a.ease || "linear" }; p.keys.push(k); p.keys.sort((x, y) => x.t - y.t); } else { if (a.value !== undefined) k.v = +a.value; if (a.ease) k.ease = a.ease; } if (a.prop === "remap") c.remap = true; if (!c.open) c.open = 1; render(); },
   // ease: "easy" | "in" | "out" | "linear" | "hold" — on one keyframe (time) or all keyframes of a property
-  ease: a => { const [c] = pick(a); const ks = (c.props[a.prop] || { keys: [] }).keys.filter(k => a.time === undefined || near(c.start + k.t, parseTime(a.time))); selKeys.clear(); for (const q of ks) selKeys.set(q, { id: c.id, k: a.prop }); keyAction({ easy: "kease", ease: "kease", in: "keasein", out: "keaseout", linear: "klinear", hold: "khold" }[a.ease] || "kease"); return ks.length; },
+  ease: a => { const [c] = pick(a); needProp(c, a.prop); const ks = (c.props[a.prop] || { keys: [] }).keys.filter(k => a.time === undefined || near(c.start + k.t, parseTime(a.time))); selKeys.clear(); for (const q of ks) selKeys.set(q, { id: c.id, k: a.prop }); keyAction({ easy: "kease", ease: "kease", in: "keasein", out: "keaseout", linear: "klinear", hold: "khold" }[a.ease] || "kease"); return ks.length; },
   workArea: a => { const k = project.comps[cur]; commit(); if (a.reset) delete k.wa; else k.wa = { a: parseTime(a.start ?? 0), b: parseTime(a.end ?? duration()) }; render(); return waRange(); },
   trimToWorkArea: () => trimToWorkArea(),
-  reverseKeys: a => { const [c] = pick(a); selKeys.clear(); for (const q of (c.props[a.prop] || { keys: [] }).keys) selKeys.set(q, { id: c.id, k: a.prop }); keyAction("kreverse"); },
+  // ---- graph workflow (see "Graph and curves" in the guide) ----
+  getGraph: a => { const [c] = pick(a); const samples = Math.min(60, Math.max(0, Math.floor(+a.samples || 0))); const names = a.prop ? (needProp(c, a.prop), [a.prop]) : Object.keys(c.props).filter(k => c.props[k].keys.length); return { layer: c.id, graphs: names.filter(k => c.props[k] && c.props[k].keys.length).map(k => graphOf(c, k, samples)) }; },
+  setKey: a => {
+    const [c] = pick(a); const [p, k] = keyAt(c, a.prop, a.time); const i = p.keys.indexOf(k);
+    if (a.value !== undefined && (typeof a.value !== "number" || !isFinite(a.value))) throw new Error("value must be a number");
+    let ease; if (a.ease !== undefined) { ease = EASE_NAMES[a.ease]; if (!ease) throw unknownName("ease", a.ease, Object.keys(EASE_NAMES)); }
+    let curve; if (a.curve !== undefined && a.curve !== null) { if (i === p.keys.length - 1) throw new Error("this is the last keyframe: a curve shapes the segment after a keyframe, so pick an earlier one"); curve = parseCurve(a.curve); }
+    let nt; if (a.newTime !== undefined) { nt = +clamp(parseTime(a.newTime) - c.start, 0, c.dur).toFixed(3); if (p.keys.some(q => q !== k && near(q.t, nt))) throw new Error("another keyframe is already at " + a.newTime); }
+    commit();
+    if (a.value !== undefined) k.v = a.value; if (ease) { k.ease = ease; delete k.eo; delete k.ei; } if (curve) k.curve = curve; if (a.curve === null) delete k.curve; if (nt !== undefined) { k.t = nt; p.keys.sort((x, y) => x.t - y.t); }
+    render(); refreshSheet(); const j = p.keys.indexOf(k); return keyInfo(c, p, j);
+  },
+  deleteKey: a => { const [c] = pick(a); const [p, k] = keyAt(c, a.prop, a.time); commit(); p.keys.splice(p.keys.indexOf(k), 1); if (!p.keys.length) p.v = k.v; render(); refreshSheet(); return p.keys.length; },
+  listCurves: () => { const user = loadStore("zcut-curves", {}); return { builtIn: CURVES, saved: user }; },
+  saveCurve: a => {
+    const name = String(a.name || "").trim(); if (!name) throw new Error("name is required"); if (name.length > 40) throw new Error("name is longer than 40 characters");
+    if (CURVES[name]) throw new Error(`'${name}' is a built-in curve name; pick another name`);
+    const curve = parseCurve(a.curve), user = loadStore("zcut-curves", {}); if (!user[name] && Object.keys(user).length >= 100) throw new Error("100 saved curves is the limit; deleteCurve one first");
+    user[name] = curve; if (!saveStore("zcut-curves", user)) throw new Error("This browser won't let the page save curves");
+    try { F.sig = ""; flowDraw(); } catch { } return { name, curve };
+  },
+  deleteCurve: a => { const user = loadStore("zcut-curves", {}), n = String(a.name || ""); if (!user[n]) throw unknownName("saved curve", n, Object.keys(user), CURVES[n] ? "Built-in curves cannot be deleted." : "Run listCurves to see saved curves."); delete user[n]; saveStore("zcut-curves", user); try { F.sig = ""; flowDraw(); } catch { } return Object.keys(user); },
+  reverseKeys: a => { const [c] = pick(a); needProp(c, a.prop); selKeys.clear(); for (const q of (c.props[a.prop] || { keys: [] }).keys) selKeys.set(q, { id: c.id, k: a.prop }); keyAction("kreverse"); },
   toggle: a => { const [c] = pick(a); commit(); c.sw[a.switch] = a.on ?? !c.sw[a.switch]; render(); },
-  filter: a => { const [c] = pick(a); const f = FILTERS[a.name]; if (!f) throw new Error("Filters: " + Object.keys(FILTERS).join(", ")); commit(); for (const [k] of PROPS.effects) setValue(c, k, f[k] ?? DEF[k]); render(); },
+  filter: a => { const [c] = pick(a); const f = FILTERS[a.name]; if (!f) throw unknownName("filter", a.name, Object.keys(FILTERS)); commit(); for (const [k] of PROPS.effects) setValue(c, k, f[k] ?? DEF[k]); render(); },
   text: a => { atTime(a); addText(); const c = sel(); Object.assign(c.text, { content: a.content ?? c.text.content, size: a.size ?? c.text.size, color: a.color ?? c.text.color }); render(); closeSheet(); return c.id; },
   add: a => addToTimeline(a.comp ? "comp:" + a.comp : a.media, a.time !== undefined ? parseTime(a.time) : T, a.index || 0),
   show: a => { pick(a); showProps(a.props.map(x => SHORT[x] || [x]).flat(), !!a.add); },
-  addEffect: a => { const [c] = pick(a); if (!c) throw new Error("Select a layer or pass layer"); const id = addEffect(c, a.effect); if (!id) throw new Error("Unknown effect. Effects: " + Object.keys(FX).join(", ")); for (const [k, v] of Object.entries(a.params || {})) { if (!PDEF[`fx:${id}:${k}`]) throw new Error(`${a.effect} has no parameter ${k}`); setValue(c, `fx:${id}:${k}`, +v); } const inst = c.fx.find(i => i.id === id); if (a.color) (inst.col ||= {}).color = a.color; if (a.colors) inst.col = { ...(inst.col || {}), ...a.colors }; render(); return id; },
-  setEffect: a => { const [c] = pick(a); const inst = (c.fx || []).find(i => i.id === a.effect || i.type === a.effect); if (!inst) throw new Error("No such effect on this layer"); const key = fxKey(inst, a.param); if (!PDEF[key]) throw new Error(FX[inst.type].name + " parameters: " + FX[inst.type].p.map(p => p[0]).join(", ")); commit(); atTime(a); if (a.keyframe && !prop(c, key).keys.length) toggleWatch(c, key); setValue(c, key, +a.value); render(); },
-  removeEffect: a => { const [c] = pick(a); const inst = (c.fx || []).find(i => i.id === a.effect || i.type === a.effect); if (!inst) throw new Error("No such effect on this layer"); effectOp(c, "del", inst.id); },
-  applyCurve: a => { const [c] = pick(a); const curve = Array.isArray(a.curve) ? a.curve : allCurves()[a.curve || a.preset]; if (!curve) throw new Error("Curves: " + Object.keys(allCurves()).join(", ")); selKeys.clear(); const ks = (c.props[a.prop] || { keys: [] }).keys; for (const q of ks) if (a.time === undefined || near(c.start + q.t, parseTime(a.time))) selKeys.set(q, { id: c.id, k: a.prop }); if (selKeys.size === ks.length) selKeys.delete(ks[ks.length - 1]); return applyCurve(curve, true); },
-  applyPreset: a => { const list = pick(a); if (!list.length) throw new Error("Select a layer or pass layer"); if (!allPresets()[a.preset]) throw new Error("Presets: " + Object.keys(allPresets()).join(", ")); commit(); for (const c of list) applyPreset(c, a.preset); render(); return true; },
+  addEffect: a => { const [c] = pick(a); if (!c) throw new Error("Select a layer or pass layer"); if (!FX[a.effect]) throw unknownName("effect", a.effect, fxOptions()); const names = FX[a.effect].p.map(p => p[0]); for (const k of Object.keys(a.params || {})) if (!names.includes(k)) throw unknownName("parameter", k, names, `${a.effect} parameters: ${names.join(", ")}.`); const id = addEffect(c, a.effect); for (const [k, v] of Object.entries(a.params || {})) setValue(c, `fx:${id}:${k}`, +v); const inst = c.fx.find(i => i.id === id); if (a.color) (inst.col ||= {}).color = a.color; if (a.colors) inst.col = { ...(inst.col || {}), ...a.colors }; render(); return id; },
+  setEffect: a => { const [c] = pick(a); const inst = needEffectOn(c, a.effect); const key = fxKey(inst, a.param); if (!PDEF[key]) throw unknownName("parameter", a.param, FX[inst.type].p.map(p => p[0]), FX[inst.type].name + " parameters: " + FX[inst.type].p.map(p => p[0]).join(", ") + "."); commit(); atTime(a); if (a.keyframe && !prop(c, key).keys.length) toggleWatch(c, key); setValue(c, key, +a.value); render(); },
+  removeEffect: a => { const [c] = pick(a); const inst = needEffectOn(c, a.effect); effectOp(c, "del", inst.id); },
+  applyCurve: a => { const [c] = pick(a); needProp(c, a.prop); const curve = parseCurve(a.curve ?? a.preset); selKeys.clear(); const ks = (c.props[a.prop] || { keys: [] }).keys; for (const q of ks) if (a.time === undefined || near(c.start + q.t, parseTime(a.time))) selKeys.set(q, { id: c.id, k: a.prop }); if (selKeys.size === ks.length) selKeys.delete(ks[ks.length - 1]); return applyCurve(curve, true); },
+  applyPreset: a => { const list = pick(a); if (!list.length) throw new Error("Select a layer or pass layer"); if (!allPresets()[a.preset]) throw unknownName("preset", a.preset, Object.keys(allPresets())); commit(); for (const c of list) applyPreset(c, a.preset); render(); return true; },
   savePreset: a => { const [c] = pick(a); const pr = presetFromLayer(c, a.effects !== false, a.animation !== false, a.remap !== false); const u = loadStore("zcut-presets", {}); u[a.name] = pr; saveStore("zcut-presets", u); delete $("#fxlist").dataset.built; render(); return a.name; },
   frameBlend: a => { const [c] = pick(a); commit(); c.sw.fb = a.on === false || a.mode === "off" ? 0 : a.mode === "pixel" || a.mode === "pixelMotion" ? 2 : 1; render(); return c.sw.fb; },
   compSettings: a => { const k = project.comps[a.comp || cur]; commit(); for (const f of ["name", "w", "h", "fps", "bg"]) if (a[f] !== undefined) k[f] = a[f]; if (a.duration !== undefined) k.dur = a.duration ? parseTime(a.duration) : 0; setCanvas(); syncAspect(); render(); return { name: k.name, w: k.w, h: k.h, fps: k.fps, duration: compDur(k.id) }; },
@@ -5419,7 +5500,7 @@ Object.assign(CMD, {
   marker: a => { if (a.time !== undefined) seek(parseTime(a.time)); toggleMarker(); return markers().map(m => +m.t.toFixed(3)); },
   detectBeats: async a => { if (a.layer) pick(a); await detectBeats(!!a.strong); return markers().map(m => +m.t.toFixed(3)); },
   adjustment: () => addAdjustment(),
-  blend: a => { const list = pick(a); const m = String(a.mode || "normal"); if (!BLEND_NAMES[m]) throw new Error("Unknown blend mode " + m); setBlend(m, list); return m; },
+  blend: a => { const list = pick(a); const m = String(a.mode || "normal"); if (!BLEND_NAMES[m]) throw unknownName("blend mode", m, Object.entries(BLEND_NAMES).map(([id, label]) => [id, label])); setBlend(m, list); return m; },
   fit: a => frameClips("fit", !a.layer && !a.layers && !targets().length || !!a.all), fill: a => frameClips("fill", !a.layer && !a.layers && !targets().length || !!a.all)
 });
 CMD.timeStretch = a => { const list = pick(a), f = +a.factor; if (!isFinite(f) || Math.abs(f) < 0.01) throw new Error("factor must be a percentage, e.g. 200 (half speed) or -100 (reverse)"); atTime(a); commit(); for (const c of list) stretchLayer(c, f, a.hold || "start"); render(); return list.map(c => ({ id: c.id, start: c.start, dur: c.dur })); };
@@ -5441,6 +5522,12 @@ const CMD_DOCS = {
   show: ["{ layer?, props: [\"p\",\"s\",\"r\",\"t\",\"a\"] }", "Show property rows in the timeline."], toggle: ["{ layer, switch: eye|solo|lock|mb|td, on? }", "Layer switches (td = 3D)."],
   filter: ["{ layer, name }", "Colour preset: " + Object.keys(FILTERS).join(", ")], addEffect: ["{ layer, effect, params?, colors? }", "Add an effect (see Effects below). Returns the effect id."],
   setEffect: ["{ layer, effect, param, value, time?, keyframe? }", "Change or keyframe an effect setting (effect = id or type)."], removeEffect: ["{ layer, effect }", ""],
+  getGraph: ["{ layer?, prop?, samples? }", "Read the graph: every keyframe (time, value, ease, the 4-number curve of the segment after it, customCurve) for one property or all animated ones. samples: 2-60 adds values along the animation so you can see its shape."],
+  setKey: ["{ layer, prop, time, value?, newTime?, ease?: linear|ease|hold, curve?: [x1,y1,x2,y2] | name | null }", "Edit ONE existing keyframe: change its value, move it in time, set its ease, or give the segment after it a custom curve (null removes the custom curve). Returns the key."],
+  deleteKey: ["{ layer, prop, time }", "Delete the keyframe at that time. Returns how many remain."],
+  listCurves: ["", "Built-in and saved ease curves as { name: [x1,y1,x2,y2] }."],
+  saveCurve: ["{ name, curve: [x1,y1,x2,y2] }", "Save a named custom curve (also appears in the editor's curve panel). x1,x2 must be 0-1; y1,y2 -3 to 4 (outside 0-1 = overshoot)."],
+  deleteCurve: ["{ name }", "Delete a saved curve (built-ins cannot be deleted)."],
   applyCurve: ["{ layer, prop, curve: [x1,y1,x2,y2] | \"Expo Out\", time? }", "Flow-style ease curve on the segment after a keyframe (time) or the whole property. y outside 0–1 = overshoot."],
   applyPreset: ["{ layer, preset }", "Apply an animation/effect preset at the playhead."], savePreset: ["{ layer, name, effects?, animation? }", "Save a layer's effects and keyframes as a preset."],
   frameBlend: ["{ layer, mode: \"mix\"|\"pixel\"|\"off\" }", "Frame blending for slow motion / time remap: mix = Frame Mix, pixel = Pixel Motion (optical flow, smoothest)."],
@@ -5487,6 +5574,18 @@ ${st.effects.map(e => `- \`${e.id}\` ${e.name} [${e.category}]: ${e.params.map(p
 ## Ease curves
 ${st.curves.join(", ")}
 
+## Graph and curves
+A curve is four numbers [x1,y1,x2,y2]: a cubic Bezier from (0,0) to (1,1). x1,x2 are time (0-1), y1,y2 are progress; y above 1 or below 0 overshoots. Examples: [0.16,1,0.3,1] fast then settle, [0.34,1.56,0.64,1] small overshoot, [0,0,1,1] straight line.
+1. \`getGraph { layer, prop, samples: 20 }\` first, to see the keyframes and the shape that exists.
+2. Add keys with \`addKey\`, change a single key with \`setKey\` (value, newTime, ease, or curve), remove with \`deleteKey\`.
+3. Put a curve on the segment after a key with \`setKey { curve }\` or \`applyCurve { time, curve }\`. A curve can be a saved name or four numbers.
+4. \`saveCurve { name, curve }\` keeps a custom curve for reuse (\`listCurves\`, \`deleteCurve\`). Curves are stored in this browser.
+5. \`getGraph\` again with samples to check the result, or take a snapshot.
+The last key of a property has no segment after it, so it has no curve.
+
+## Errors and suggestions
+A failed command returns \`{ "ok": false, "error": "..." }\`. When a name is wrong the error lists the closest matches ("Did you mean: ripple?") and the reply has \`did_you_mean\` and \`check_with: "help"\`. Read the message, fix that one thing and retry. Nothing is changed by a failed command. \`GET /api/zcut/ping\` needs no key and tells you the service is reachable; \`/status\` needs the link key.
+
 ## Animation presets
 ${st.presets.join(", ")}
 
@@ -5501,13 +5600,13 @@ Media: ${st.media.map(m => `${m.name} [${m.id}] ${m.type} ${m.duration}s`).join(
     layers: L().map((c, i) => ({ index: i, id: c.id, name: c.name, type: c.type, comp: c.comp, effects: (c.fx || []).map(i => ({ id: i.id, type: i.type, on: i.on })), start: +c.start.toFixed(3), dur: +c.dur.toFixed(3), in: timecode(c.start), out: timecode(c.start + c.dur), speed: c.speed, remap: !!c.remap, switches: c.sw,
       props: Object.fromEntries(Object.entries(c.props).map(([k, p]) => [k, p.keys.length ? { keys: p.keys.map(q => ({ time: +(c.start + q.t).toFixed(3), value: q.v, ease: q.ease })) } : { value: p.v }])) })),
     curves: Object.keys(allCurves()), presets: Object.keys(allPresets()), effects: Object.entries(FX).map(([id, d]) => ({ id, name: d.name, category: d.cat, params: d.p.map(p => ({ key: p[0], name: p[1], min: p[2], max: p[3], default: p[4] })), colors: (d.colors || []).map(x => ({ key: x[0], name: x[1], default: x[2] })) })), media: Object.entries(media).map(([id, m]) => ({ id, name: m.name, type: m.type, duration: +m.dur.toFixed(3), width: m.w, height: m.h })), properties: ALL_PROPS.map(p => ({ key: p[0], name: p[1], min: p[2], max: p[3], default: p[4], unit: p[5] })), filters: Object.keys(FILTERS) }),
-  run: (name, args = {}) => { if (!CMD[name]) throw new Error("Unknown command " + name + ". Commands: " + Object.keys(CMD).join(", ")); return CMD[name](args); }
+  run: (name, args = {}) => { if (!CMD[name]) throw unknownName("command", name, Object.keys(CMD)); return CMD[name](args); }
 };
 addEventListener("message", async e => {
   const d = e.data;
-  if (d && typeof d.zcutScript === "string") { const lines = []; let reply; try { const r = await runScript(d.zcutScript, (...a) => lines.push(a.join(" "))); reply = { zcutReply: d.id ?? true, ok: true, result: r, log: lines }; } catch (err) { reply = { zcutReply: d.id ?? true, ok: false, error: err.message, log: lines }; } try { e.source && e.source.postMessage(JSON.parse(JSON.stringify(reply)), "*"); } catch {} return; }
+  if (d && typeof d.zcutScript === "string") { const lines = []; let reply; try { const r = await runScript(d.zcutScript, (...a) => lines.push(a.join(" "))); reply = { zcutReply: d.id ?? true, ok: true, result: r, log: lines }; } catch (err) { reply = { zcutReply: d.id ?? true, ok: false, error: err.message, ...errHint(err), log: lines }; } try { e.source && e.source.postMessage(JSON.parse(JSON.stringify(reply)), "*"); } catch {} return; }
   if (!d || typeof d.zcut !== "string") return;
-  let reply; try { reply = { zcutReply: d.id ?? true, ok: true, result: ZCut.run(d.zcut, d.args || {}) }; } catch (err) { reply = { zcutReply: d.id ?? true, ok: false, error: err.message }; }
+  let reply; try { reply = { zcutReply: d.id ?? true, ok: true, result: ZCut.run(d.zcut, d.args || {}) }; } catch (err) { reply = { zcutReply: d.id ?? true, ok: false, error: err.message, ...errHint(err) }; }
   try { e.source && e.source.postMessage(JSON.parse(JSON.stringify(reply)), "*"); } catch {}
 });
 

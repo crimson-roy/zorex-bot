@@ -124,7 +124,7 @@ function createZcutBridge(options = {}) {
             if (!s) { json(res, 401, { error: "Missing or unknown link key. Open the Z_Cut editor, tap AI Link, and send the key as 'Authorization: Bearer <key>'." }); return true; }
 
             if (req.method === "GET" && p === "/api/zcut/editor/next") { const job = await nextJob(s, Math.min(POLL_WAIT_MS, +(url.searchParams.get("wait") || 25) * 1000)); if (res.writableEnded) return true; json(res, 200, { job }); return true; }
-            if (req.method === "POST" && p === "/api/zcut/editor/done") { const b = await readJson(req), pend = s.pending.get(b.id); if (pend) { clearTimeout(pend.timer); s.pending.delete(b.id); pend.resolve({ ok: !!b.ok, result: b.result, error: b.error, log: b.log }); } s.lastSeen = now(); json(res, 200, { ok: true }); return true; }
+            if (req.method === "POST" && p === "/api/zcut/editor/done") { const b = await readJson(req), pend = s.pending.get(b.id); if (pend) { clearTimeout(pend.timer); s.pending.delete(b.id); pend.resolve({ ok: !!b.ok, result: b.result, error: b.error, ...(Array.isArray(b.did_you_mean) ? { did_you_mean: b.did_you_mean.slice(0, 5).map(x => String(x).slice(0, 80)), check_with: "help" } : {}), log: b.log }); } s.lastSeen = now(); json(res, 200, { ok: true }); return true; }
             if (req.method === "POST" && (p === "/api/zcut/editor/file" || p === "/api/zcut/upload")) {
                 const name = url.searchParams.get("name") || req.headers["x-filename"] || "upload.bin", buf = await readBody(req, MAX_UPLOAD, false);
                 if (!buf.length) { json(res, 400, { error: "Empty upload" }); return true; }
@@ -170,7 +170,8 @@ The user opens the editor, taps **AI Link**, and gives you a link key. Send it o
     Authorization: Bearer <link key>
 
 ## Endpoints
-- \`GET  /api/zcut/status\` — is the editor tab connected?
+- \`GET  /api/zcut/ping\` — no key needed: is the service reachable? (\`{"ok":true,"service":"zcut"}\`). Try this first if a call fails.
+- \`GET  /api/zcut/status\` — needs the link key: is the editor tab connected?
 - \`GET  /api/zcut/help\` — full command guide for this project (commands, properties, effects, presets, current layers). **Read this first.**
 - \`GET  /api/zcut/state\` — the project as JSON (layers with ids, media, effects, keyframes).
 - \`POST /api/zcut/run\` — run one command \`{"command":"split","args":{"layer":"<id>","time":2.5}}\`, several \`{"commands":[{"command":"…","args":{}}]}\`, or a JavaScript script \`{"script":"const s = zcut.state(); …"}\`.
@@ -183,7 +184,8 @@ The user opens the editor, taps **AI Link**, and gives you a link key. Send it o
 ## Rules
 - Always use layer and media ids from \`/state\`; never guess them. Leave out \`layer\` to use the selected layer(s).
 - Times: seconds (2.5), "hh:mm:ss:ff" timecode, or frames "45f".
-- Errors come back as \`{"ok":false,"error":"…"}\` with a reason — read it and fix the call.
+- Errors come back as \`{"ok":false,"error":"…"}\` with a reason — read it and fix the call. A wrong name also returns \`did_you_mean\` (closest matches) and \`check_with:"help"\`; a failed command changes nothing.
+- Graph and curves: \`getGraph\` reads keyframes and their curves, \`setKey\` edits one key (value, newTime, ease, curve), \`deleteKey\`, \`saveCurve\` / \`listCurves\` / \`deleteCurve\` keep named curves, and \`applyCurve\` takes a name or four numbers [x1,y1,x2,y2]. \`/help\` has the details and examples.
 `;
 }
 
@@ -197,7 +199,7 @@ function openapi(base) {
         components: {
             securitySchemes: { linkKey: { type: "http", scheme: "bearer", description: "The link key shown in the editor under AI Link" } },
             schemas: {
-                Reply: { type: "object", properties: { ok: { type: "boolean" }, result: { description: "Command result (any JSON). For render/snapshot it holds a url." }, error: { type: "string" }, log: { type: "array", items: { type: "string" } } } },
+                Reply: { type: "object", properties: { ok: { type: "boolean" }, result: { description: "Command result (any JSON). For render/snapshot it holds a url." }, error: { type: "string" }, did_you_mean: { type: "array", items: { type: "string" }, description: "Closest matches when a name was wrong" }, check_with: { type: "string" }, log: { type: "array", items: { type: "string" } } } },
                 Step: { type: "object", required: ["command"], properties: { command: { type: "string", description: "Command name, e.g. split, addKey, addEffect, applyPreset" }, args: { type: "object", additionalProperties: true } } }
             }
         },

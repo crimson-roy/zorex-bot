@@ -22,7 +22,8 @@ So **the Z_Cut tab must stay open** while an AI edits. Each tab has a secret **l
 ## Endpoints
 | Method | Path | Does |
 |---|---|---|
-| GET | `/api/zcut/status` | Is the editor tab connected? |
+| GET | `/api/zcut/ping` | **No key needed.** Is the service reachable? `{"ok":true,"service":"zcut","version":1}`. Try it first when something fails. |
+| GET | `/api/zcut/status` | Needs the link key. Is the editor tab connected? |
 | GET | `/api/zcut/help` | Full guide for the AI: commands, properties, effects, presets, current layers (Markdown). **Read first.** |
 | GET | `/api/zcut/state` | Project JSON (layer ids, timing, effects, keyframes, media) |
 | POST | `/api/zcut/run` | `{"command","args"}` or `{"commands":[…]}` or `{"script":"…js…"}` |
