@@ -3244,7 +3244,17 @@ let lastScript = "";
 var bridge = { on: false, key: "", base: "", status: "off", jobs: 0, last: "" };
 const jsonSafe = x => { try { return JSON.parse(JSON.stringify(x === undefined ? null : x)); } catch { return String(x); } };
 async function bridgeFetch(path, opts = {}) { return fetch(bridge.base + path, { ...opts, headers: { Authorization: "Bearer " + bridge.key, ...(opts.headers || {}) } }); }
-async function bridgeUpload(blob, name) { const r = await bridgeFetch("/api/zcut/editor/file?name=" + encodeURIComponent(name), { method: "POST", headers: { "Content-Type": blob.type || "application/octet-stream" }, body: blob }); if (!r.ok) throw new Error("Upload to the site failed (" + r.status + ")"); return (await r.json()).file; }
+// Results must not be lost because the site restarted or the network blipped: retry for a few minutes.
+async function bridgeFetchRetry(path, opts = {}, maxMs = 240000) {
+  const t0 = Date.now(); let wait = 1000, last;
+  for (;;) {
+    try { const r = await bridgeFetch(path, opts); if (r.status < 500 || r.status === 501) return r; last = new Error("HTTP " + r.status); }
+    catch (err) { last = err; }
+    if (Date.now() - t0 + wait > maxMs) throw last;
+    setBridgeStatus("retrying"); await new Promise(r => setTimeout(r, wait)); wait = Math.min(15000, wait * 2);
+  }
+}
+async function bridgeUpload(blob, name) { const r = await bridgeFetchRetry("/api/zcut/editor/file?name=" + encodeURIComponent(name), { method: "POST", headers: { "Content-Type": blob.type || "application/octet-stream" }, body: blob }); if (!r.ok) throw new Error("Upload to the site failed (" + r.status + ")"); return (await r.json()).file; }
 const nextFrame = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
 async function bridgeJob(job) {
   if (job.kind === "run") return await ZCut.run(job.cmd, job.args || {});
@@ -3293,7 +3303,7 @@ async function bridgeLoop() {
       try { const res = await bridgeJob(job); reply = job.kind === "script" ? { id: job.id, ok: true, result: res.result, log: res.log } : { id: job.id, ok: true, result: jsonSafe(res) }; render(); }
       catch (err) { reply = { id: job.id, ok: false, error: err.message || String(err), ...errHint(err), result: err.partial ? jsonSafe(err.partial) : undefined }; }
       clearInterval(beat);
-      await bridgeFetch("/api/zcut/editor/done", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(reply) });
+      await bridgeFetchRetry("/api/zcut/editor/done", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(reply) });
       setBridgeStatus("linked");
     } catch (err) { fails++; setBridgeStatus("retrying"); await new Promise(r => setTimeout(r, Math.min(15000, 1000 * 2 ** Math.min(fails, 4)))); }
   }
