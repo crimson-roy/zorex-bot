@@ -8,12 +8,18 @@ const { findEmploymentAnywhere } = require("../lib/jobOffers");
 // redeploy doesn't wipe portfolios or reset the market. See lib/dataPath.js.
 const USERS_FILE = dataPath("users.json");
 const MARKET_FILE = dataPath("market.json");
+const VIEWS_FILE = dataPath("invest-views.json");
 
 // How often the market moves, and how many missed ticks we'll catch up on
 // in one go if the bot was offline for a while (prevents a huge compounding
 // jump after a long downtime).
 const TICK_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes
 const MAX_CATCHUP_TICKS = 12;
+
+// Buying without opening the market (.invest) in the last 10 minutes risks a
+// scam: 15% chance, and the money is lost with nothing in return.
+const VIEW_WINDOW_MS = 10 * 60 * 1000;
+const SCAM_CHANCE = 0.15;
 
 // risk: 0 = "Secure" (🛡️, gentle steady drift, never crashes)
 // risk: N = N% chance each tick of a crash (-15% to -30%), otherwise a
@@ -44,6 +50,39 @@ function loadMarket() {
 
 function saveMarket(market) {
     fs.writeFileSync(MARKET_FILE, JSON.stringify(market, null, 4), "utf8");
+}
+
+// Last time each player opened the market listing (.invest), kept on disk so a
+// restart doesn't count everyone as "didn't check".
+function loadViews() {
+    try {
+        return JSON.parse(fs.readFileSync(VIEWS_FILE, "utf8"));
+    } catch (_) {
+        return {};
+    }
+}
+
+function markMarketViewed(sender) {
+    const now = Date.now();
+    const views = loadViews();
+
+    views[sender] = now;
+
+    for (const id in views) {
+        if (now - views[id] > 60 * 60 * 1000) delete views[id];
+    }
+
+    try {
+        fs.writeFileSync(VIEWS_FILE, JSON.stringify(views), "utf8");
+    } catch (err) {
+        console.error("[invest] could not save market views:", err.message);
+    }
+}
+
+function viewedMarketRecently(sender) {
+    const at = loadViews()[sender];
+
+    return Number.isFinite(at) && Date.now() - at <= VIEW_WINDOW_MS;
 }
 
 function randomFloat(min, max) {
@@ -82,7 +121,9 @@ function tickMarket() {
         ticks = Math.min(ticks, MAX_CATCHUP_TICKS);
         changed = true;
 
-        let rate = market[id].rate;
+        // Compound on the unrounded price. Rounding every tick made small gains
+        // vanish, so a price that reached 1 could never climb back.
+        let rate = Number.isFinite(market[id].exact) ? market[id].exact : market[id].rate;
 
         for (let i = 0; i < ticks; i++) {
 
@@ -96,6 +137,9 @@ function tickMarket() {
 
         }
 
+        rate = Math.max(1, rate);
+
+        market[id].exact = rate;
         market[id].rate = Math.max(1, Math.round(rate));
         market[id].lastTick = now;
 
@@ -142,6 +186,8 @@ ${lines.join("\n")}
         },
         { quoted: msg }
     );
+
+    markMarketViewed(msg.key.participant || msg.key.remoteJid);
 
 }
 
@@ -195,6 +241,28 @@ async function tradeAsset(sock, msg, action, args) {
                 { text: `❌ You need ${total.toLocaleString()} 🌙 to buy ${amount} ${def.name}.\n\n💰 Wallet: ${users[sender].wallet.toLocaleString()} 🌙` },
                 { quoted: msg }
             );
+        }
+
+        // Buying blind is risky: no .invest in the last 10 minutes can mean a scam.
+        if (!viewedMarketRecently(sender) && Math.random() < SCAM_CHANCE) {
+
+            users[sender].wallet -= total;
+            saveUsers(users);
+
+            return await sock.sendMessage(
+                msg.key.remoteJid,
+                {
+                    text: `🕵️ *SCAMMED!*
+You rushed in without checking the market and a fake broker took your money.
+» Lost    : ${total.toLocaleString()} 🌙
+» Got     : nothing
+» Wallet  : ${users[sender].wallet.toLocaleString()} 🌙
+
+Check .invest first next time. Buying within 10 minutes of looking is safe.`
+                },
+                { quoted: msg }
+            );
+
         }
 
         users[sender].wallet -= total;
