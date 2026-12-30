@@ -4487,6 +4487,19 @@ async function makeSource(c, el) {
   } catch (err) { console.warn("Z_Cut export: using seek mode for", media[c.media].name, err.message); }
   const src = new SeekSource(el, media[c.media].dur); src.kind = "seek"; return src;
 }
+// Some phones' hardware decoders fail mid-clip ("Decoding error"). Instead of failing the export, that clip switches to the slower video-element path.
+async function exportFrame(c, el, t) {
+  const src = exportSources[c.id];
+  try { return await src.get(t); }
+  catch (err) {
+    if (!src || src.kind !== "decode") throw err;
+    console.warn("Z_Cut export: decoder failed for", media[c.media].name, "- switching to seek mode:", err && err.message);
+    try { src.drop(); } catch {}
+    const seek = new SeekSource(el, media[c.media].dur); seek.kind = "seek"; seek.fellBack = true; exportSources[c.id] = seek; exportFallbacks.add(media[c.media].name);
+    return await seek.get(t);
+  }
+}
+const exportFallbacks = new Set();
 let exportSources = {}, exportFrames = {};
 // put every visible video on exactly the frame needed at comp time t (nested comps included)
 async function prepareFrame(compId, t, jobs = []) {
@@ -4505,9 +4518,9 @@ async function prepareFrame(compId, t, jobs = []) {
       if (old && old.blend) try { old.blend[0].close(); } catch {}
       if (c.sw.fb) {
         const fps = media[c.media].fps || 30, fi = st * fps, i0 = Math.floor(fi + 1e-6), fr = fi - i0;
-        if (fr > 0.02) { const a = await src.get(i0 / fps + 1e-4), oc = new OffscreenCanvas(a.displayWidth || a.width, a.displayHeight || a.height); oc.getContext("2d").drawImage(a, 0, 0); const A = oc.transferToImageBitmap(), B = await src.get((i0 + 1) / fps + 1e-4); exportFrames[c.id] = { blend: [A, B, fr] }; return; }
+        if (fr > 0.02) { const a = await exportFrame(c, el, i0 / fps + 1e-4), oc = new OffscreenCanvas(a.displayWidth || a.width, a.displayHeight || a.height); oc.getContext("2d").drawImage(a, 0, 0); const A = oc.transferToImageBitmap(), B = await exportFrame(c, el, (i0 + 1) / fps + 1e-4); exportFrames[c.id] = { blend: [A, B, fr] }; return; }
       }
-      exportFrames[c.id] = await src.get(st);
+      exportFrames[c.id] = await exportFrame(c, el, st);
     })());
   }
   return jobs;
