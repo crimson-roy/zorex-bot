@@ -182,7 +182,9 @@ async function investCommand(sock, msg, text) {
 ${lines.join("\n")}
 ━━━━━━━━━━━━━━━━━━━━━━━━━
 .invest buy <id> <amount>
-.invest sell <id> <amount>`
+.invest sell <id> <amount>
+
+📝 Note: Failure to check this window at least 10 minutes before any purchase has a 15% risk of getting scammed on the spot.`
         },
         { quoted: msg }
     );
@@ -253,12 +255,8 @@ async function tradeAsset(sock, msg, action, args) {
                 msg.key.remoteJid,
                 {
                     text: `🕵️ *SCAMMED!*
-You rushed in without checking the market and a fake broker took your money.
 » Lost    : ${total.toLocaleString()} 🌙
-» Got     : nothing
-» Wallet  : ${users[sender].wallet.toLocaleString()} 🌙
-
-Check .invest first next time. Buying within 10 minutes of looking is safe.`
+» Wallet  : ${users[sender].wallet.toLocaleString()} 🌙`
                 },
                 { quoted: msg }
             );

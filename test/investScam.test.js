@@ -46,6 +46,9 @@ async function main() {
     Math.random = () => 0.99;
     await run(".invest");
     const rate = read("market.json").gold.rate;
+    const listing = await run(".invest");
+    assert(listing.includes("at least 10 minutes before any purchase has a 15% risk"), listing);
+    console.log("PASS the .invest window ends with the scam note");
     fs.unlinkSync(path.join(dir, "invest-views.json"));
 
     // 1. Buying blind and unlucky: money gone, nothing received.
