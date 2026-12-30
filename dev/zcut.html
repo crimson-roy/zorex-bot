@@ -3326,10 +3326,10 @@ function openAiLink() {
   const on = bridge.on;
   sheet.innerHTML = `<header><h3>AI Link</h3><button class="ib" data-close aria-label="Close"><svg class="i"><use href="#i-x"/></svg></button></header>
     ${on ? `<p class="ailrow"><span id="aildot" class="aildot" data-st="${bridge.status}"></span><span id="ailstat"></span></p>
-    <p class="note" style="margin-top:0">Give an AI (ChatGPT, Claude, the <code>zcut</code> command line tool) this key and it can edit this project while this tab stays open. Anyone with the key can edit, so only share it with AIs you use.</p>
+    <p class="note" style="margin-top:0">Give an AI (ChatGPT, Claude, the <code>zcut</code> command line tool) this key and it can edit this project while this tab stays open. Anyone with the key can edit, so only share it with AIs you use. <b>Copy MCP link</b> is for apps with a connector screen that takes a URL: the link contains your key, so treat it like a password.</p>
     <div class="field"><label for="ailkey">Link key</label><input id="ailkey" readonly value="${bridge.key}" class="sname" style="width:100%;font-family:ui-monospace,Menlo,monospace"></div>
     <div class="field"><label for="ailbase">Address for AIs</label><input id="ailbase" readonly value="${esc(aiBase())}" class="sname" style="width:100%"></div>
-    <div class="chips"><button class="btn main" data-ailcopy="prompt">Copy prompt for ChatGPT</button><button class="btn" data-ailcopy="key">Copy key</button><button class="btn" data-ailcopy="cli">Copy CLI setup</button><button class="btn" data-ailnew>New key</button></div>
+    <div class="chips"><button class="btn main" data-ailcopy="prompt">Copy prompt for ChatGPT</button><button class="btn" data-ailcopy="key">Copy key</button><button class="btn" data-ailcopy="mcp">Copy MCP link</button><button class="btn" data-ailcopy="cli">Copy CLI setup</button><button class="btn" data-ailnew>New key</button></div>
     <div class="chips"><a class="btn" href="${aiBase()}/api/zcut/openapi.json" target="_blank" rel="noopener">OpenAPI (for a custom GPT)</a><a class="btn" href="${aiBase()}/api/zcut/guide" target="_blank" rel="noopener">API guide</a></div>
     <p class="note">Jobs run here so far: ${bridge.jobs}. "New key" disconnects every AI that has the old one.</p>`
     : `<p class="note" style="margin-top:0">AI Link works when Z_Cut is opened from the website (<code>/zcut</code>), because the site relays the AI's commands to this tab. Here you can still use <b>Scripts</b> and the AI guide.</p>`}`;
@@ -3338,7 +3338,7 @@ function openAiLink() {
 async function aiLinkClick(e) {
   const t = e.target.closest("button"); if (!t) return;
   if (t.hasAttribute("data-close")) { sheet.classList.remove("wide"); return closeSheet(); }
-  if (t.dataset.ailcopy) { const txt = { key: bridge.key, prompt: aiPrompt(), cli: `zcut link ${aiBase()} ${bridge.key}` }[t.dataset.ailcopy]; try { await navigator.clipboard.writeText(txt); toast("Copied"); } catch { const i = $("#ailkey"); i.value = txt; i.select(); toast("Select and copy the text in the box"); } return; }
+  if (t.dataset.ailcopy) { const txt = { key: bridge.key, prompt: aiPrompt(), cli: `zcut link ${aiBase()} ${bridge.key}`, mcp: `${aiBase()}/api/zcut/mcp/${bridge.key}` }[t.dataset.ailcopy]; try { await navigator.clipboard.writeText(txt); toast("Copied"); } catch { const i = $("#ailkey"); i.value = txt; i.select(); toast("Select and copy the text in the box"); } return; }
   if (t.hasAttribute("data-ailnew")) { await bridgeKey(true); toast("New key made. AIs with the old key can't edit any more."); return openAiLink(); }
 }
 async function runScript(code, log = () => {}) {

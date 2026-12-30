@@ -29,6 +29,7 @@ So **the Z_Cut tab must stay open** while an AI edits. Each tab has a secret **l
 | POST | `/api/zcut/shortrender` | `{"range":"2-6","quality":"draft|low|medium|full"}` → small MP4 of just that range (max 30 s), returns a URL. Needs the editor tab and AI Link. |
 | POST | `/api/zcut/contactsheet` | `{"range":"0-10","count":8}` → one PNG of labelled frames |
 | POST | `/api/zcut/report` | `{"range":"0-20"}` → cuts, markers and sound levels with notes (max 120 s) |
+| POST | `/api/zcut/mcp` | MCP server (streamable HTTP, JSON-RPC). Key as `Authorization: Bearer <key>` or in the URL `/api/zcut/mcp/<key>`. Tools: `zcut_help`, `zcut_state`, `zcut_run`, `zcut_snapshot`, `zcut_contact_sheet`, `zcut_report`, `zcut_short_render`, `zcut_render`, `zcut_import`. See `docs/ZCUT_MCP.md`. |
 | POST | `/api/zcut/run` | `{"command","args"}` or `{"commands":[…]}` or `{"script":"…js…"}` |
 | POST | `/api/zcut/upload?name=clip.mp4` | Raw file body → imported and added to the timeline (`&add=0` only imports, `&at=3` places it) |
 | POST | `/api/zcut/import` | `{"url": "https://…/clip.mp4"}` |

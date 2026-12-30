@@ -85,6 +85,46 @@ async function main() {
         const spec = await (await fetch(base + "/api/zcut/openapi.json")).json();
         for (const route of ["shortrender", "contactsheet", "report"]) assert.ok(spec.paths["/api/zcut/" + route], route + " missing from openapi");
 
+        // ---- MCP endpoint: behave like an MCP client ----
+        const rpc = async (method, params, id, headers = auth, path = "/api/zcut/mcp") => { const r = await fetch(base + path, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id, method, params }) }); return { status: r.status, body: r.status === 202 || r.status === 204 ? null : await r.json() }; };
+        const noKey = await fetch(base + "/api/zcut/mcp", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }); assert.equal(noKey.status, 401);
+        assert.equal((await fetch(base + "/api/zcut/mcp", { headers: auth })).status, 405);
+        const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } }, 1);
+        assert.equal(init.status, 200); assert.equal(init.body.result.protocolVersion, "2025-06-18"); assert.equal(init.body.result.serverInfo.name, "zcut"); assert.ok(init.body.result.capabilities.tools);
+        const oldVer = await rpc("initialize", { protocolVersion: "1999-01-01" }, 2); assert.equal(oldVer.body.result.protocolVersion, "2025-06-18");
+        const note = await fetch(base + "/api/zcut/mcp", { method: "POST", headers: auth, body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) }); assert.equal(note.status, 202);
+        const list = await rpc("tools/list", {}, 3); const names = list.body.result.tools.map(t => t.name);
+        for (const n of ["zcut_help", "zcut_state", "zcut_run", "zcut_snapshot", "zcut_contact_sheet", "zcut_report", "zcut_short_render", "zcut_render", "zcut_import"]) assert.ok(names.includes(n), n + " missing");
+        for (const t of list.body.result.tools) { assert.equal(t.inputSchema.type, "object"); assert.ok(t.description.length > 20); assert.equal(typeof t.annotations.readOnlyHint === "boolean" || t.annotations.readOnlyHint === undefined, true); }
+        assert.equal(list.body.result.tools.find(t => t.name === "zcut_state").annotations.readOnlyHint, true);
+        assert.equal((await rpc("nope", {}, 4)).body.error.code, -32601);
+        assert.equal((await rpc("ping", {}, 5)).body.result && true, true);
+        // editor plays its part: a run call arrives as a job and the reply comes back as MCP content
+        const np2 = fetch(base + "/api/zcut/editor/next?wait=5", { headers: auth }).then(r => r.json());
+        await new Promise(resolve => setTimeout(resolve, 100));
+        const callP = rpc("tools/call", { name: "zcut_run", arguments: { command: "setEfect", args: {} } }, 6);
+        const job2 = await np2; assert.equal(job2.job.kind, "run"); assert.equal(job2.job.cmd, "setEfect");
+        await fetch(base + "/api/zcut/editor/done", { method: "POST", headers: auth, body: JSON.stringify({ id: job2.job.id, ok: false, error: "no such command 'setEfect'. Did you mean: setEffect?", did_you_mean: ["setEffect"] }) });
+        const call = await callP; assert.equal(call.body.result.isError, true); assert.match(call.body.result.content[0].text, /setEffect/); assert.match(call.body.result.content[0].text, /did_you_mean/);
+        // snapshot: the picture is returned inline as an image block, and as a link
+        const np3 = fetch(base + "/api/zcut/editor/next?wait=5", { headers: auth }).then(r => r.json());
+        await new Promise(resolve => setTimeout(resolve, 100));
+        const snapP = rpc("tools/call", { name: "zcut_snapshot", arguments: { time: 1 } }, 7);
+        const job3 = await np3; assert.equal(job3.job.kind, "snapshot");
+        const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
+        const up = await fetch(base + "/api/zcut/editor/file?name=frame.png", { method: "POST", headers: { Authorization: "Bearer " + key, "Content-Type": "image/png" }, body: png }); const { file: fid } = await up.json();
+        await fetch(base + "/api/zcut/editor/done", { method: "POST", headers: auth, body: JSON.stringify({ id: job3.job.id, ok: true, result: { __file: fid, time: 1 } }) });
+        const snap = await snapP; assert.equal(snap.body.result.isError, false);
+        const img = snap.body.result.content.find(c => c.type === "image"); assert.ok(img, "image block missing"); assert.equal(img.mimeType, "image/png"); assert.equal(Buffer.from(img.data, "base64").length, png.length);
+        assert.match(snap.body.result.content[0].text, /\/api\/zcut\/files\//);
+        // the key can also live in the URL
+        const viaUrl = await rpc("tools/list", {}, 8, { "Content-Type": "application/json" }, "/api/zcut/mcp/" + key); assert.equal(viaUrl.status, 200); assert.ok(viaUrl.body.result.tools.length >= 9);
+        const badKey = await rpc("tools/list", {}, 9, { "Content-Type": "application/json" }, "/api/zcut/mcp/" + "0".repeat(32)); assert.equal(badKey.status, 401);
+        // a batch of requests
+        const batch = await fetch(base + "/api/zcut/mcp", { method: "POST", headers: auth, body: JSON.stringify([{ jsonrpc: "2.0", id: 10, method: "ping" }, { jsonrpc: "2.0", id: 11, method: "tools/list" }]) }); assert.equal((await batch.json()).length, 2);
+        // unknown tool
+        const unk = await rpc("tools/call", { name: "zcut_nope", arguments: {} }, 12); assert.equal(unk.body.result.isError, true);
+
         const unauthorized = await fetch(base + "/api/zcut/state");
         assert.equal(unauthorized.status, 401);
 

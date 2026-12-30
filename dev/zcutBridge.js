@@ -7,6 +7,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 const crypto = require("node:crypto");
+const { createMcp } = require("./zcutMcp");
 
 const MAX_JSON = 2 * 1024 * 1024;
 const MAX_UPLOAD = 1024 * 1024 * 1024;               // 1 GB per file
@@ -103,6 +104,8 @@ function createZcutBridge(options = {}) {
         return reply;
     }
 
+    const mcp = createMcp({ session, online, enqueue, shapeReply, files, readBody, maxJson: MAX_JSON, cors, baseUrl });
+
     async function handle(req, res, url) {
         const p = url.pathname;
         if (!(p === "/zcut" || p === "/zcut/" || p === "/editor" || p.startsWith("/api/zcut"))) return false;
@@ -112,6 +115,7 @@ function createZcutBridge(options = {}) {
                 const html = fs.readFileSync(htmlPath);
                 res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer" }); res.end(html); return true;
             }
+            if (p === "/api/zcut/mcp" || p.startsWith("/api/zcut/mcp/")) { await mcp.handle(req, res, url, p); return true; }
             if (p === "/api/zcut/ping") { json(res, 200, { ok: true, service: "zcut", version: 1 }); return true; }
             if (req.method === "GET" && p === "/api/zcut/openapi.json") { json(res, 200, openapi(baseUrl(req))); return true; }
             if (req.method === "GET" && p === "/api/zcut/guide") { res.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8", ...cors() }); res.end(GUIDE(baseUrl(req))); return true; }
@@ -183,6 +187,7 @@ The user opens the editor, taps **AI Link**, and gives you a link key. Send it o
 - \`POST /api/zcut/shortrender\` — \`{"range":"2-6","quality":"low"}\` renders only that range (max 30 s) at small size → an MP4 link. For AIs that can watch video. Takes a while; wait for the reply.
 - \`POST /api/zcut/contactsheet\` — \`{"range":"0-10","count":8}\` → one PNG of labelled frames, so you can see the whole edit at a glance.
 - \`POST /api/zcut/report\` — \`{"range":"0-20"}\` → cut times, markers and sound levels (peak, loudness, clipping) with plain notes.
+- \`POST /api/zcut/mcp\` — an MCP server (Model Context Protocol) for apps that support connectors: send the link key as the Bearer token, or put it in the URL (\`/api/zcut/mcp/<key>\`) when the app only takes a URL. Tools: zcut_help, zcut_state, zcut_run, zcut_snapshot, zcut_contact_sheet, zcut_report, zcut_short_render, zcut_render, zcut_import.
 - \`GET  /api/zcut/openapi.json\` — OpenAPI 3.1 spec (for ChatGPT custom GPT Actions).
 
 ## Rules
