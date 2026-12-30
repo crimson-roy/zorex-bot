@@ -125,6 +125,40 @@ async function main() {
         // unknown tool
         const unk = await rpc("tools/call", { name: "zcut_nope", arguments: {} }, 12); assert.equal(unk.body.result.isError, true);
 
+        // ---- job history, async jobs, heartbeat, busy check, restart survival ----
+        {
+            const poll = () => fetch(base + "/api/zcut/editor/next?wait=2", { headers: auth }).then(r => r.json());
+            const answer = (id, body) => fetch(base + "/api/zcut/editor/done", { method: "POST", headers: auth, body: JSON.stringify({ id, ...body }) }).then(r => r.json());
+            // async render: returns a job id at once, polling shows running then done with a file link
+            const nextP = poll(); await new Promise(r => setTimeout(r, 100));
+            const started = await fetch(base + "/api/zcut/render", { method: "POST", headers: auth, body: JSON.stringify({ async: true }) });
+            assert.equal(started.status, 202); const sj = await started.json(); assert.match(sj.jobId, /^[a-f0-9]{16}$/);
+            const got = (await nextP).job; assert.equal(got.id, sj.jobId);
+            let one = await (await fetch(base + "/api/zcut/jobs/" + sj.jobId, { headers: auth })).json(); assert.equal(one.status, "running");
+            const busy = await (await fetch(base + "/api/zcut/busy")).json(); assert.equal(busy.pending, 1);
+            const hb = await fetch(base + "/api/zcut/editor/ping", { method: "POST", headers: auth }); assert.equal(hb.status, 200);
+            const upl = await fetch(base + "/api/zcut/editor/file?name=out.mp4", { method: "POST", headers: { ...auth, "Content-Type": "video/mp4" }, body: Buffer.from("fakevideo") }); const up = await upl.json();
+            assert.equal((await answer(sj.jobId, { ok: true, result: { __file: up.file, name: "out.mp4" } })).delivered, true);
+            one = await (await fetch(base + "/api/zcut/jobs/" + sj.jobId, { headers: auth })).json();
+            assert.equal(one.status, "done"); assert.match(one.url, /^http/); assert.equal((await (await fetch(base + "/api/zcut/busy")).json()).pending, 0);
+            const list = await (await fetch(base + "/api/zcut/jobs?limit=5", { headers: auth })).json(); assert.equal(list.jobs[0].id, sj.jobId); assert.equal(list.running, 0);
+            // a forwarded request cannot read /busy
+            assert.equal((await fetch(base + "/api/zcut/busy", { headers: { "x-forwarded-for": "1.2.3.4" } })).status, 404);
+            // MCP: zcut_jobs works and wait:false returns a job id
+            const mj = await rpc("tools/call", { name: "zcut_jobs", arguments: {} }, 50); assert.equal(mj.body.result.isError, false); assert.match(mj.body.result.content[0].text, new RegExp(sj.jobId));
+            // a job that is still running when the server "restarts" is reported as lost, history and keys survive
+            const next2 = poll(); await new Promise(r => setTimeout(r, 100));
+            const lostStart = await (await fetch(base + "/api/zcut/run", { method: "POST", headers: auth, body: JSON.stringify({ command: "getState", async: true }) })).json(); await next2;
+            await new Promise(r => setTimeout(r, 1000));              // let the state file be written
+            const bridge2 = createZcutBridge({ htmlPath, filesDir: path.join(tempDir, "files"), publicBase: "http://127.0.0.1" });
+            try {
+                assert.ok(bridge2.sessions.has(key), "key survives a restart");
+                const h = bridge2.sessions.get(key).jobs.find(j => j.id === lostStart.jobId); assert.equal(h.status, "lost");
+                assert.equal(bridge2.sessions.get(key).jobs.find(j => j.id === sj.jobId).status, "done");
+                assert.ok([...bridge2.files.values()].some(f => f.name === "out.mp4"), "rendered file record survives");
+            } finally { bridge2.close(); }
+        }
+
         const unauthorized = await fetch(base + "/api/zcut/state");
         assert.equal(unauthorized.status, 401);
 

@@ -3287,9 +3287,12 @@ async function bridgeLoop() {
       fails = 0; setBridgeStatus("linked");
       const { job } = await r.json(); if (!job) continue;
       bridge.jobs++; bridge.last = job.kind + (job.cmd ? " " + job.cmd : ""); setBridgeStatus("working");
+      // long jobs (exports) keep the editor from polling: tell the server we are alive and busy
+      const beat = setInterval(() => { bridgeFetch("/api/zcut/editor/ping", { method: "POST" }).catch(() => {}); }, 5000);
       let reply;
       try { const res = await bridgeJob(job); reply = job.kind === "script" ? { id: job.id, ok: true, result: res.result, log: res.log } : { id: job.id, ok: true, result: jsonSafe(res) }; render(); }
       catch (err) { reply = { id: job.id, ok: false, error: err.message || String(err), ...errHint(err), result: err.partial ? jsonSafe(err.partial) : undefined }; }
+      clearInterval(beat);
       await bridgeFetch("/api/zcut/editor/done", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(reply) });
       setBridgeStatus("linked");
     } catch (err) { fails++; setBridgeStatus("retrying"); await new Promise(r => setTimeout(r, Math.min(15000, 1000 * 2 ** Math.min(fails, 4)))); }

@@ -23,18 +23,19 @@ const TOOLS = [
     { name: "zcut_help", title: "Z_Cut guide", description: "Read this first. Markdown guide to every command, property, effect, preset, curve and graph tool, plus the current layers. Read-only.", schema: obj({}), annotations: { readOnlyHint: true } },
     { name: "zcut_state", title: "Project state", description: "The whole project as JSON: comp, playhead, layer ids with timing, effects and keyframes, and imported media ids. Read-only. Use ids from here; never guess them.", schema: obj({}), annotations: { readOnlyHint: true } },
     { name: "zcut_run", title: "Run editor commands", description: 'Edit the project. Give ONE of: command + args (e.g. {"command":"addKey","args":{"layer":"<id>","prop":"scale","time":1,"value":120}}), commands (a list of {command,args} run in order, stops at the first failure), or script (JavaScript using zcut.run). Command names and arguments are listed by zcut_help. Includes pre-composing layers (compile), keyframes and graph curves (getGraph, setKey, saveCurve), effects, masks, time remap, comp settings and undo.',
-        schema: obj({ command: { type: "string", description: "A single command name." }, args: { type: "object", description: "Arguments for that command." }, commands: { type: "array", items: obj({ command: { type: "string" }, args: { type: "object" } }, ["command"]), description: "Several commands, run in order." }, script: { type: "string", description: "JavaScript using zcut.run(name, args), zcut.state(), log() and sleep()." } }),
+        schema: obj({ wait: { type: "boolean", description: "Set false to get a job id back at once, then check zcut_jobs. Use this for long jobs (renders), because a connection can time out." }, command: { type: "string", description: "A single command name." }, args: { type: "object", description: "Arguments for that command." }, commands: { type: "array", items: obj({ command: { type: "string" }, args: { type: "object" } }, ["command"]), description: "Several commands, run in order." }, script: { type: "string", description: "JavaScript using zcut.run(name, args), zcut.state(), log() and sleep()." } }),
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false } },
     { name: "zcut_snapshot", title: "Look at one frame", description: "Render one frame of the edit and return it as an image (and a link). Read-only. time defaults to the playhead.", schema: obj({ time: { description: 'Seconds, timecode or "45f".' } }), annotations: { readOnlyHint: true }, image: true },
-    { name: "zcut_contact_sheet", title: "Contact sheet", description: "One image with evenly spaced, timecode-labelled frames of the edit, so you can see the whole thing at a glance. Default: whole comp, 8 frames. Read-only.", schema: obj({ range: RANGE, count: { type: "integer", minimum: 2, maximum: 16 }, columns: { type: "integer" }, tileWidth: { type: "integer" } }), annotations: { readOnlyHint: true }, image: true },
-    { name: "zcut_report", title: "Cuts and sound report", description: "Facts about a range (max 120 s): cut times, markers and the mixed sound level (peak, loudness, clipping percentage, per-second values) with plain notes. Check this before saying the sound is fine. Read-only.", schema: obj({ range: RANGE }), annotations: { readOnlyHint: true } },
-    { name: "zcut_short_render", title: "Short preview video", description: "Render only a short range (max 30 s) at small size to an MP4 and return its link. Only useful if you can watch video; otherwise use zcut_contact_sheet. Takes a while. Does not change the playhead or work area.", schema: obj({ range: RANGE, quality: { type: "string", enum: ["draft", "low", "medium", "full"] } }), annotations: { readOnlyHint: true } },
-    { name: "zcut_render", title: "Render full video", description: "Export the whole work area to an MP4 in the editor and return a download link. Can take minutes.", schema: obj({ comp: { type: "string", description: "Comp id; default the open comp." } }), annotations: { readOnlyHint: true } },
-    { name: "zcut_import", title: "Import media from a link", description: "Download a video, image or audio file from a direct link, import it and (by default) add it to the timeline.", schema: obj({ url: { type: "string" }, name: { type: "string" }, add: { type: "boolean", description: "Add to the timeline (default true)." }, at: { description: "Time to place it at." } }, ["url"]), annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true } }
+    { name: "zcut_contact_sheet", title: "Contact sheet", description: "One image with evenly spaced, timecode-labelled frames of the edit, so you can see the whole thing at a glance. Default: whole comp, 8 frames. Read-only.", schema: obj({ wait: { type: "boolean", description: "Set false to get a job id back at once, then check zcut_jobs. Use this for long jobs (renders), because a connection can time out." }, range: RANGE, count: { type: "integer", minimum: 2, maximum: 16 }, columns: { type: "integer" }, tileWidth: { type: "integer" } }), annotations: { readOnlyHint: true }, image: true },
+    { name: "zcut_report", title: "Cuts and sound report", description: "Facts about a range (max 120 s): cut times, markers and the mixed sound level (peak, loudness, clipping percentage, per-second values) with plain notes. Check this before saying the sound is fine. Read-only.", schema: obj({ wait: { type: "boolean", description: "Set false to get a job id back at once, then check zcut_jobs. Use this for long jobs (renders), because a connection can time out." }, range: RANGE }), annotations: { readOnlyHint: true } },
+    { name: "zcut_short_render", title: "Short preview video", description: "Render only a short range (max 30 s) at small size to an MP4 and return its link. Only useful if you can watch video; otherwise use zcut_contact_sheet. Takes a while. Does not change the playhead or work area.", schema: obj({ wait: { type: "boolean", description: "Set false to get a job id back at once, then check zcut_jobs. Use this for long jobs (renders), because a connection can time out." }, range: RANGE, quality: { type: "string", enum: ["draft", "low", "medium", "full"] } }), annotations: { readOnlyHint: true } },
+    { name: "zcut_render", title: "Render full video", description: "Export the whole work area to an MP4 in the editor and return a download link. Can take minutes.", schema: obj({ wait: { type: "boolean", description: "Set false to get a job id back at once, then check zcut_jobs. Use this for long jobs (renders), because a connection can time out." }, comp: { type: "string", description: "Comp id; default the open comp." } }), annotations: { readOnlyHint: true } },
+    { name: "zcut_jobs", title: "Job history", description: "Check whether past commands, exports and renders actually finished. With no id: the recent jobs for this editor (newest first) with status (running, done, failed, lost), error, result and file links. With id: that one job. Use it after any call made with wait=false, or whenever a request timed out. Read-only.", schema: obj({ id: { type: "string", description: "A job id returned earlier." }, status: { type: "string", enum: ["queued", "running", "done", "failed", "lost"] }, limit: { type: "integer", minimum: 1, maximum: 50 } }), annotations: { readOnlyHint: true } },
+    { name: "zcut_import", title: "Import media from a link", description: "Download a video, image or audio file from a direct link, import it and (by default) add it to the timeline.", schema: obj({ wait: { type: "boolean", description: "Set false to get a job id back at once, then check zcut_jobs. Use this for long jobs (renders), because a connection can time out." }, url: { type: "string" }, name: { type: "string" }, add: { type: "boolean", description: "Add to the timeline (default true)." }, at: { description: "Time to place it at." } }, ["url"]), annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true } }
 ];
 
 function createMcp(ctx) {
-    const { session, online, enqueue, shapeReply, files, readBody, maxJson, cors, baseUrl } = ctx;
+    const { session, online, enqueue, shapeReply, files, readBody, maxJson, cors, baseUrl, listJobs, getJob } = ctx;
     const toolList = TOOLS.map(t => ({ name: t.name, title: t.title, description: t.description, inputSchema: t.schema, annotations: { openWorldHint: false, ...t.annotations } }));
 
     const text = s => ({ type: "text", text: String(s).length > MAX_TEXT ? String(s).slice(0, MAX_TEXT) + "\n…(cut: too long; ask for less)" : String(s) });
@@ -55,25 +56,31 @@ function createMcp(ctx) {
     async function callTool(req, s, name, a) {
         const tool = TOOLS.find(t => t.name === name);
         if (!tool) return failure(`no such tool '${name}'`, { tools: TOOLS.map(t => t.name) });
-        if (!online(s)) return failure("No Z_Cut editor is connected with this key. Open the editor on the website (/zcut), tap AI Link, and keep the tab open.");
         a = a && typeof a === "object" ? a : {};
-        let reply;
+        if (name === "zcut_jobs") {                                    // history works even when the editor is closed
+            if (a.id) { const v = getJob(req, s, String(a.id)); return v ? { content: [text(JSON.stringify(v, null, 1))], isError: false } : failure("No such job (only the last 50 are kept). Call zcut_jobs with no id to list them."); }
+            return { content: [text(JSON.stringify(listJobs(req, s, { status: a.status, limit: a.limit }), null, 1))], isError: false };
+        }
+        if (!online(s)) return failure("No Z_Cut editor is connected with this key. Open the editor on the website (/zcut), tap AI Link, and keep the tab open.");
+        let reply, early = null;
+        const go = (kind, payload) => { const pr = enqueue(s, kind, payload); if (a.wait === false) { early = { content: [text(JSON.stringify({ ok: true, jobId: pr.jobId, status: "running", next: "Call zcut_jobs with this id to see when it finishes, and for the file link." }, null, 1))], isError: false }; return null; } return pr; };
         switch (name) {
-            case "zcut_help": reply = await enqueue(s, "help", {}); break;
-            case "zcut_state": reply = await enqueue(s, "state", {}); break;
+            case "zcut_help": reply = await go("help", {}); break;
+            case "zcut_state": reply = await go("state", {}); break;
             case "zcut_run":
-                if (typeof a.script === "string") reply = await enqueue(s, "script", { code: a.script });
-                else if (Array.isArray(a.commands)) reply = await enqueue(s, "commands", { commands: a.commands });
-                else if (typeof a.command === "string") reply = await enqueue(s, "run", { cmd: a.command, args: a.args || {} });
+                if (typeof a.script === "string") reply = await go("script", { code: a.script });
+                else if (Array.isArray(a.commands)) reply = await go("commands", { commands: a.commands });
+                else if (typeof a.command === "string") reply = await go("run", { cmd: a.command, args: a.args || {} });
                 else return failure("Give one of: command (+ args), commands, or script.");
                 break;
-            case "zcut_snapshot": reply = await enqueue(s, "snapshot", { time: a.time }); break;
-            case "zcut_contact_sheet": reply = await enqueue(s, "contactsheet", { args: a }); break;
-            case "zcut_report": reply = await enqueue(s, "report", { args: a }); break;
-            case "zcut_short_render": reply = await enqueue(s, "shortrender", { args: a }); break;
-            case "zcut_render": reply = await enqueue(s, "render", { comp: a.comp }); break;
-            case "zcut_import": if (!a.url) return failure("url is required"); reply = await enqueue(s, "import", { url: String(a.url), name: a.name, at: a.at, add: a.add !== false }); break;
+            case "zcut_snapshot": reply = await go("snapshot", { time: a.time }); break;
+            case "zcut_contact_sheet": reply = await go("contactsheet", { args: a }); break;
+            case "zcut_report": reply = await go("report", { args: a }); break;
+            case "zcut_short_render": reply = await go("shortrender", { args: a }); break;
+            case "zcut_render": reply = await go("render", { comp: a.comp }); break;
+            case "zcut_import": if (!a.url) return failure("url is required"); reply = await go("import", { url: String(a.url), name: a.name, at: a.at, add: a.add !== false }); break;
         }
+        if (early) return early;
         return pack(req, s, reply, tool);
     }
 

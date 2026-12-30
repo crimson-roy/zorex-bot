@@ -15,6 +15,7 @@ const FILE_TTL_MS = 12 * 60 * 60 * 1000;
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_SESSIONS = 500;
 const POLL_WAIT_MS = 25000;
+const MAX_JOBS = 50;
 const ONLINE_MS = 40000;
 const JOB_TIMEOUT = { shortrender: 15 * 60 * 1000, contactsheet: 5 * 60 * 1000, report: 5 * 60 * 1000, render: 30 * 60 * 1000, import: 10 * 60 * 1000, default: 3 * 60 * 1000 };
 
@@ -27,6 +28,31 @@ function createZcutBridge(options = {}) {
     fs.mkdirSync(filesDir, { recursive: true });
     const sessions = new Map();                      // key -> { key, created, lastSeen, queue: [], waiters: [], pending: Map(jobId -> {resolve, timer}) }
     const files = new Map();                         // fileId -> { path, name, type, session, created }
+
+    // keys, file records and job history survive a server restart (rendered files stay on disk)
+    const stateFile = options.stateFile || process.env.ZCUT_STATE_FILE || path.join(filesDir, "_state.json");
+    let saveTimer = null;
+    function saveState() {
+        if (saveTimer) return;
+        saveTimer = setTimeout(() => {
+            saveTimer = null;
+            try {
+                const out = { v: 1, sessions: [...sessions.values()].map(x => ({ key: x.key, created: x.created, jobs: x.jobs.slice(-MAX_JOBS) })), files: [...files].map(([id, f]) => ({ id, ...f })) };
+                const tmp = stateFile + ".tmp"; fs.writeFileSync(tmp, JSON.stringify(out)); fs.renameSync(tmp, stateFile);
+            } catch { /* history is a convenience; never break a request over it */ }
+        }, 800);
+        if (saveTimer.unref) saveTimer.unref();
+    }
+    function loadState() {
+        let d; try { d = JSON.parse(fs.readFileSync(stateFile, "utf8")); } catch { return; }
+        for (const x of d.sessions || []) {
+            if (!/^[a-f0-9]{32,64}$/.test(x.key || "")) continue;
+            const jobs = (x.jobs || []).map(j => j.status === "queued" || j.status === "running" ? { ...j, status: "lost", finishedAt: Date.now(), error: "The server restarted before this finished. It may still have finished in the editor: check the Render Queue. If the editor reports it later, this entry updates." } : j);
+            sessions.set(x.key, { key: x.key, created: x.created || Date.now(), lastSeen: 0, queue: [], waiters: [], pending: new Map(), jobs });
+        }
+        for (const f of d.files || []) if (f && f.id && f.path && fs.existsSync(f.path)) { const { id, ...rest } = f; files.set(id, rest); }
+    }
+    loadState();
 
     const now = () => Date.now();
     const rid = (n = 16) => crypto.randomBytes(n).toString("hex");
@@ -53,32 +79,59 @@ function createZcutBridge(options = {}) {
         let s = sessions.get(key);
         if (!s && create) {
             if (sessions.size >= MAX_SESSIONS) { const oldest = [...sessions.values()].sort((a, b) => a.lastSeen - b.lastSeen)[0]; if (oldest) dropSession(oldest.key); }
-            s = { key, created: now(), lastSeen: 0, queue: [], waiters: [], pending: new Map() }; sessions.set(key, s);
+            s = { key, created: now(), lastSeen: 0, queue: [], waiters: [], pending: new Map(), jobs: [] }; sessions.set(key, s); saveState();
         }
         return s || null;
     }
-    function dropSession(key) { const s = sessions.get(key); if (!s) return; for (const w of s.waiters) { clearTimeout(w.timer); w.done(null); } for (const p of s.pending.values()) { clearTimeout(p.timer); p.resolve({ ok: false, error: "The editor session ended." }); } sessions.delete(key); }
+    function dropSession(key) { const s = sessions.get(key); if (!s) return; for (const w of s.waiters) { clearTimeout(w.timer); w.done(null); } for (const p of s.pending.values()) { clearTimeout(p.timer); p.resolve({ ok: false, error: "The editor session ended." }); } sessions.delete(key); saveState(); }
     const online = s => !!s && now() - s.lastSeen < ONLINE_MS;
+
+    // ---- job history ----
+    const labelOf = (kind, payload) => {
+        const a = payload.args || {};
+        if (kind === "run") return "run " + payload.cmd;
+        if (kind === "commands") return "commands (" + (payload.commands || []).length + ")";
+        if (kind === "shortrender" || kind === "contactsheet" || kind === "report") return kind + (a.range ? " " + a.range : a.start !== undefined ? " " + a.start + "-" + a.end : "");
+        if (kind === "import") return "import " + String(payload.url || "").slice(0, 60);
+        return kind;
+    };
+    const mark = (s, id, patch) => { const h = s.jobs.find(j => j.id === id); if (h) Object.assign(h, patch); return h; };
+    function summarise(kind, reply) {
+        const ok = !!(reply && reply.ok), patch = { status: ok ? "done" : "failed", ok, finishedAt: now() };
+        if (!ok) { patch.error = String((reply && reply.error) || "failed").slice(0, 400); if (reply && reply.did_you_mean) patch.did_you_mean = reply.did_you_mean; }
+        const r = reply && reply.result;
+        if (ok && r !== undefined && kind !== "state" && kind !== "help") {
+            if (r && r.__file) { const { __file, ...rest } = r; patch.fileId = __file; patch.result = rest; }
+            else { const t = JSON.stringify(r); patch.result = t && t.length <= 4000 ? r : { note: "result too large to keep here" }; }
+        }
+        return patch;
+    }
+    const jobView = (req, h) => { const { fileId, ...v } = h; if (fileId) { if (files.has(fileId)) v.url = fileUrl(req, fileId); else { v.url = null; v.note = "the file has expired (files are kept for 12 hours)"; } } v.ageSeconds = Math.round((now() - h.queuedAt) / 1000); return v; };
+    const listJobs = (req, s, o = {}) => { let list = s.jobs.slice().reverse(); if (o.status) list = list.filter(j => j.status === o.status); if (o.kind) list = list.filter(j => j.kind === o.kind); return { jobs: list.slice(0, Math.min(MAX_JOBS, Math.max(1, +o.limit || 20))).map(h => jobView(req, h)), running: s.jobs.filter(j => j.status === "running" || j.status === "queued").length }; };
+    const getJob = (req, s, id) => { const h = s.jobs.find(j => j.id === id); return h ? jobView(req, h) : null; };
 
     // caller → job → editor
     function enqueue(s, kind, payload) {
         const job = { id: rid(8), kind, ...payload, queued: now() };
-        return new Promise(resolve => {
-            const timer = setTimeout(() => { s.pending.delete(job.id); s.queue = s.queue.filter(j => j.id !== job.id); resolve({ ok: false, error: "Timed out waiting for the editor. Is the Z_Cut tab open with this link key?" }); }, JOB_TIMEOUT[kind] || JOB_TIMEOUT.default);
-            s.pending.set(job.id, { resolve, timer });
+        s.jobs.push({ id: job.id, kind, label: labelOf(kind, payload), status: "queued", queuedAt: now() }); while (s.jobs.length > MAX_JOBS) s.jobs.shift(); saveState();
+        const p = new Promise(resolve => {
+            const done = reply => { mark(s, job.id, summarise(kind, reply)); saveState(); resolve(reply); };
+            const timer = setTimeout(() => { s.pending.delete(job.id); s.queue = s.queue.filter(j => j.id !== job.id); done({ ok: false, error: "Timed out waiting for the editor. Is the Z_Cut tab open with this link key?" }); }, JOB_TIMEOUT[kind] || JOB_TIMEOUT.default); if (timer.unref) timer.unref();
+            s.pending.set(job.id, { resolve: done, timer });
             const w = s.waiters.shift();
-            if (w) { clearTimeout(w.timer); w.done(job); } else s.queue.push(job);
+            if (w) { clearTimeout(w.timer); mark(s, job.id, { status: "running", startedAt: now() }); w.done(job); } else s.queue.push(job);
         });
+        p.jobId = job.id; return p;
     }
     function nextJob(s, waitMs) {
         s.lastSeen = now();
-        if (s.queue.length) return Promise.resolve(s.queue.shift());
+        if (s.queue.length) { const j = s.queue.shift(); mark(s, j.id, { status: "running", startedAt: now() }); saveState(); return Promise.resolve(j); }
         return new Promise(resolve => { const w = { done: resolve, timer: setTimeout(() => { s.waiters = s.waiters.filter(x => x !== w); resolve(null); }, waitMs) }; s.waiters.push(w); });
     }
 
     function saveFile(s, name, buf, type) {
         const id = rid(16), safe = String(name || "file").replace(/[^\w.\- ]+/g, "_").slice(0, 120) || "file", p = path.join(filesDir, id + "-" + safe);
-        fs.writeFileSync(p, buf); files.set(id, { path: p, name: safe, type: type || guessType(safe), session: s.key, created: now(), size: buf.length });
+        fs.writeFileSync(p, buf); saveState(); files.set(id, { path: p, name: safe, type: type || guessType(safe), session: s.key, created: now(), size: buf.length });
         return id;
     }
     const guessType = n => ({ mp4: "video/mp4", mov: "video/quicktime", webm: "video/webm", mkv: "video/x-matroska", mp3: "audio/mpeg", wav: "audio/wav", m4a: "audio/mp4", aac: "audio/aac", ogg: "audio/ogg", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif", json: "application/json" }[(n.split(".").pop() || "").toLowerCase()] || "application/octet-stream");
@@ -86,7 +139,7 @@ function createZcutBridge(options = {}) {
 
     function cleanup() {
         const t = now();
-        for (const [id, f] of files) if (t - f.created > FILE_TTL_MS) { try { fs.unlinkSync(f.path); } catch {} files.delete(id); }
+        for (const [id, f] of files) if (t - f.created > FILE_TTL_MS) { try { fs.unlinkSync(f.path); } catch {} files.delete(id); saveState(); }
         for (const [k, s] of sessions) if (!s.pending.size && t - Math.max(s.created, s.lastSeen) > SESSION_TTL_MS) dropSession(k);
     }
     const sweeper = setInterval(cleanup, 10 * 60 * 1000); sweeper.unref && sweeper.unref();
@@ -104,7 +157,12 @@ function createZcutBridge(options = {}) {
         return reply;
     }
 
-    const mcp = createMcp({ session, online, enqueue, shapeReply, files, readBody, maxJson: MAX_JSON, cors, baseUrl });
+    // send the editor's answer, or (body.async === true) answer at once with a job id the caller can poll
+    async function sendJob(res, req, s, b, promise, shape = true) {
+        if (b && b.async === true) { json(res, 202, { ok: true, jobId: promise.jobId, status: "running", poll: baseUrl(req) + "/api/zcut/jobs/" + promise.jobId, note: "Check GET /api/zcut/jobs/<jobId> until status is done or failed." }); return; }
+        const r = await promise; json(res, r.ok ? 200 : 422, shape ? shapeReply(req, s, r) : r);
+    }
+    const mcp = createMcp({ session, online, enqueue, shapeReply, files, readBody, maxJson: MAX_JSON, cors, baseUrl, listJobs, getJob });
 
     async function handle(req, res, url) {
         const p = url.pathname;
@@ -124,11 +182,18 @@ function createZcutBridge(options = {}) {
 
             // the editor tab: new key, poll for jobs, post results, upload renders
             if (req.method === "POST" && p === "/api/zcut/link") { const key = rid(16); session(key, true); json(res, 200, { key }); return true; }
-            const key = keyOf(req, url), s = session(key, p === "/api/zcut/editor/next");
+            if (p === "/api/zcut/busy") {            // for deploy scripts on this machine only: is any job running?
+                const local = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress) && !req.headers["x-forwarded-for"];
+                if (!local) { json(res, 404, { error: "Unknown Z_Cut API route." }); return true; }
+                let pending = 0; const running = []; for (const x of sessions.values()) { pending += x.pending.size; for (const j of x.jobs) if (j.status === "running" || j.status === "queued") running.push({ kind: j.kind, label: j.label, status: j.status, ageSeconds: Math.round((now() - j.queuedAt) / 1000) }); }
+                json(res, 200, { pending, running }); return true;
+            }
+            const key = keyOf(req, url), s = session(key, p === "/api/zcut/editor/next" || p === "/api/zcut/editor/ping");
             if (!s) { json(res, 401, { error: "Missing or unknown link key. Open the Z_Cut editor, tap AI Link, and send the key as 'Authorization: Bearer <key>'." }); return true; }
 
             if (req.method === "GET" && p === "/api/zcut/editor/next") { const job = await nextJob(s, Math.min(POLL_WAIT_MS, +(url.searchParams.get("wait") || 25) * 1000)); if (res.writableEnded) return true; json(res, 200, { job }); return true; }
-            if (req.method === "POST" && p === "/api/zcut/editor/done") { const b = await readJson(req), pend = s.pending.get(b.id); if (pend) { clearTimeout(pend.timer); s.pending.delete(b.id); pend.resolve({ ok: !!b.ok, result: b.result, error: b.error, ...(Array.isArray(b.did_you_mean) ? { did_you_mean: b.did_you_mean.slice(0, 5).map(x => String(x).slice(0, 80)), check_with: "help" } : {}), log: b.log }); } s.lastSeen = now(); json(res, 200, { ok: true }); return true; }
+            if (req.method === "POST" && p === "/api/zcut/editor/done") { const b = await readJson(req), pend = s.pending.get(b.id); if (pend) { clearTimeout(pend.timer); s.pending.delete(b.id); pend.resolve({ ok: !!b.ok, result: b.result, error: b.error, ...(Array.isArray(b.did_you_mean) ? { did_you_mean: b.did_you_mean.slice(0, 5).map(x => String(x).slice(0, 80)), check_with: "help" } : {}), log: b.log }); } else { const h = s.jobs.find(j => j.id === b.id); if (h && h.status !== "done") { Object.assign(h, summarise(h.kind, { ok: !!b.ok, result: b.result, error: b.error }), { late: true }); saveState(); } } s.lastSeen = now(); json(res, 200, { ok: true, delivered: !!pend }); return true; }
+            if (req.method === "POST" && p === "/api/zcut/editor/ping") { s.lastSeen = now(); json(res, 200, { ok: true, pending: s.pending.size }); return true; }
             if (req.method === "POST" && (p === "/api/zcut/editor/file" || p === "/api/zcut/upload")) {
                 const name = url.searchParams.get("name") || req.headers["x-filename"] || "upload.bin", buf = await readBody(req, MAX_UPLOAD, false);
                 if (!buf.length) { json(res, 400, { error: "Empty upload" }); return true; }
@@ -141,22 +206,25 @@ function createZcutBridge(options = {}) {
             }
 
             // callers (AI / CLI)
-            if (req.method === "GET" && p === "/api/zcut/status") { json(res, 200, { connected: online(s), lastSeenSecondsAgo: s.lastSeen ? Math.round((now() - s.lastSeen) / 1000) : null, queued: s.queue.length, running: s.pending.size }); return true; }
+            if (req.method === "GET" && p === "/api/zcut/status") { json(res, 200, { connected: online(s), lastSeenSecondsAgo: s.lastSeen ? Math.round((now() - s.lastSeen) / 1000) : null, queued: s.queue.length, running: s.pending.size, runningJobs: s.jobs.filter(j => j.status === "running" || j.status === "queued").map(j => ({ id: j.id, label: j.label, status: j.status })) }); return true; }
+            if (req.method === "GET" && p === "/api/zcut/jobs") { json(res, 200, listJobs(req, s, { limit: url.searchParams.get("limit"), status: url.searchParams.get("status"), kind: url.searchParams.get("kind") })); return true; }
+            const jm = /^\/api\/zcut\/jobs\/([a-f0-9]{16})$/.exec(p);
+            if (req.method === "GET" && jm) { const v = getJob(req, s, jm[1]); if (!v) { json(res, 404, { error: "No such job (only the last " + MAX_JOBS + " are kept)." }); return true; } json(res, 200, v); return true; }
             const needEditor = () => { if (online(s)) return false; json(res, 409, { error: "No Z_Cut editor is connected with this key. Open the editor on the website (/zcut) and keep the tab open." }); return true; };
             if (req.method === "GET" && (p === "/api/zcut/state" || p === "/api/zcut/help")) { if (needEditor()) return true; const r = await enqueue(s, p.endsWith("state") ? "state" : "help", {}); if (p.endsWith("help") && r.ok && url.searchParams.get("format") !== "json") { res.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8", ...cors() }); res.end(String(r.result)); return true; } json(res, r.ok ? 200 : 422, r); return true; }
             if (req.method === "POST" && p === "/api/zcut/run") {
                 const b = await readJson(req); if (needEditor()) return true;
-                let r;
-                if (typeof b.script === "string") r = await enqueue(s, "script", { code: b.script });
-                else if (Array.isArray(b.commands)) r = await enqueue(s, "commands", { commands: b.commands });
-                else if (typeof b.command === "string" || typeof b.cmd === "string") r = await enqueue(s, "run", { cmd: b.command || b.cmd, args: b.args || {} });
+                let pr;
+                if (typeof b.script === "string") pr = enqueue(s, "script", { code: b.script });
+                else if (Array.isArray(b.commands)) pr = enqueue(s, "commands", { commands: b.commands });
+                else if (typeof b.command === "string" || typeof b.cmd === "string") pr = enqueue(s, "run", { cmd: b.command || b.cmd, args: b.args || {} });
                 else { json(res, 400, { error: "Send { command, args }, { commands: [{ command, args }, …] } or { script }" }); return true; }
-                json(res, r.ok ? 200 : 422, r); return true;
+                await sendJob(res, req, s, b, pr, false); return true;
             }
-            if (req.method === "POST" && p === "/api/zcut/import") { const b = await readJson(req); if (!b.url) { json(res, 400, { error: "Send { url } (a direct link to a video, image or audio file). To send a file from your computer use POST /api/zcut/upload." }); return true; } if (needEditor()) return true; const r = await enqueue(s, "import", { url: String(b.url), name: b.name, at: b.at, add: b.add !== false }); json(res, r.ok ? 200 : 422, shapeReply(req, s, r)); return true; }
-            if (req.method === "POST" && p === "/api/zcut/render") { const b = await readJson(req); if (needEditor()) return true; const r = await enqueue(s, "render", { comp: b.comp }); json(res, r.ok ? 200 : 422, shapeReply(req, s, r)); return true; }
-            if (req.method === "POST" && (p === "/api/zcut/shortrender" || p === "/api/zcut/contactsheet" || p === "/api/zcut/report")) { const b = await readJson(req); if (needEditor()) return true; const kind = p.slice("/api/zcut/".length); const r = await enqueue(s, kind, { args: b }); json(res, r.ok ? 200 : 422, shapeReply(req, s, r)); return true; }
-            if (req.method === "POST" && p === "/api/zcut/snapshot") { const b = await readJson(req); if (needEditor()) return true; const r = await enqueue(s, "snapshot", { time: b.time }); json(res, r.ok ? 200 : 422, shapeReply(req, s, r)); return true; }
+            if (req.method === "POST" && p === "/api/zcut/import") { const b = await readJson(req); if (!b.url) { json(res, 400, { error: "Send { url } (a direct link to a video, image or audio file). To send a file from your computer use POST /api/zcut/upload." }); return true; } if (needEditor()) return true; await sendJob(res, req, s, b, enqueue(s, "import", { url: String(b.url), name: b.name, at: b.at, add: b.add !== false })); return true; }
+            if (req.method === "POST" && p === "/api/zcut/render") { const b = await readJson(req); if (needEditor()) return true; await sendJob(res, req, s, b, enqueue(s, "render", { comp: b.comp })); return true; }
+            if (req.method === "POST" && (p === "/api/zcut/shortrender" || p === "/api/zcut/contactsheet" || p === "/api/zcut/report")) { const b = await readJson(req); if (needEditor()) return true; const kind = p.slice("/api/zcut/".length); await sendJob(res, req, s, b, enqueue(s, kind, { args: b })); return true; }
+            if (req.method === "POST" && p === "/api/zcut/snapshot") { const b = await readJson(req); if (needEditor()) return true; await sendJob(res, req, s, b, enqueue(s, "snapshot", { time: b.time })); return true; }
             json(res, 404, { error: "Unknown Z_Cut API route. See " + baseUrl(req) + "/api/zcut/guide" }); return true;
         } catch (err) {
             if (!res.headersSent) json(res, err.status || 500, { error: err.status ? err.message : "Z_Cut bridge error: " + err.message });
@@ -176,7 +244,9 @@ The user opens the editor, taps **AI Link**, and gives you a link key. Send it o
 
 ## Endpoints
 - \`GET  /api/zcut/ping\` — no key needed: is the service reachable? (\`{"ok":true,"service":"zcut"}\`). Try this first if a call fails.
-- \`GET  /api/zcut/status\` — needs the link key: is the editor tab connected?
+- \`GET  /api/zcut/status\` — needs the link key: is the editor tab connected, and which jobs are running?
+- \`GET  /api/zcut/jobs\` — the last jobs for this key (newest first): kind, label, status (running/done/failed/lost), error, result, file link. \`?status=running\`, \`?kind=render\`, \`?limit=20\`. \`GET /api/zcut/jobs/<id>\` for one. Use it to check whether an export or a past command really finished.
+- Long jobs (render, shortrender, contactsheet, report, import, run): add \`"async": true\` to the body to get \`{"jobId":…}\` back at once, then poll \`/api/zcut/jobs/<jobId>\`.
 - \`GET  /api/zcut/help\` — full command guide for this project (commands, properties, effects, presets, current layers). **Read this first.**
 - \`GET  /api/zcut/state\` — the project as JSON (layers with ids, media, effects, keyframes).
 - \`POST /api/zcut/run\` — run one command \`{"command":"split","args":{"layer":"<id>","time":2.5}}\`, several \`{"commands":[{"command":"…","args":{}}]}\`, or a JavaScript script \`{"script":"const s = zcut.state(); …"}\`.
@@ -214,6 +284,7 @@ function openapi(base) {
         },
         security: auth,
         paths: {
+            "/api/zcut/jobs": { get: { operationId: "listJobs", summary: "Recent jobs for this key (newest first) with status, error, result and file links; use it to check whether an export or command finished", parameters: [{ name: "status", in: "query", schema: { type: "string", enum: ["queued", "running", "done", "failed", "lost"] } }, { name: "kind", in: "query", schema: { type: "string" } }, { name: "limit", in: "query", schema: { type: "integer" } }], responses: okResp } },
             "/api/zcut/status": { get: { operationId: "getStatus", summary: "Check that the editor tab is connected", responses: { "200": { description: "Status", content: { "application/json": { schema: { type: "object", properties: { connected: { type: "boolean" } } } } } } } } },
             "/api/zcut/help": { get: { operationId: "getHelp", summary: "Full guide: commands, properties, effects, presets and the current project. Read before editing.", parameters: [{ name: "format", in: "query", schema: { type: "string", enum: ["json"] }, description: "Use json to get the guide wrapped in a Reply" }], responses: { "200": { description: "Markdown guide", content: { "text/markdown": { schema: { type: "string" } }, "application/json": { schema: { $ref: "#/components/schemas/Reply" } } } } } } },
             "/api/zcut/state": { get: { operationId: "getState", summary: "Project state as JSON: layers (ids, timing, effects, keyframes), media, comps, fps", responses: okResp } },

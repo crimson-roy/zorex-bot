@@ -28,3 +28,9 @@ Z_Cut speaks the Model Context Protocol, so any app that supports MCP connectors
 
 ## Notes for a future public plugin
 This endpoint authenticates with a per-tab secret key. A public directory plugin needs one address for everyone and a proper sign-in (OAuth) so users approve access; the tools, annotations and result shapes here are meant to carry over unchanged.
+
+## Job history and long jobs
+- `zcut_jobs` (and `GET /api/zcut/jobs`, `/api/zcut/jobs/<id>`) lists recent jobs with status running/done/failed/lost, error, result and file link. Keys, file records and the last 50 jobs per key are saved to disk, so a server restart no longer drops them. Jobs that were running at restart show as `lost`; if the editor later reports them, the entry updates.
+- Long jobs: pass `wait: false` (MCP) or `"async": true` (HTTP) to get a job id at once, then poll the job.
+- The editor sends `POST /api/zcut/editor/ping` every 5 s while it runs a job, so a long export no longer looks offline.
+- `GET /api/zcut/busy` (localhost only) tells deploy scripts whether any job is running.
