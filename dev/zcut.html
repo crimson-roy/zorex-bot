@@ -3306,15 +3306,20 @@ async function startBridge() {
   try { const r = await fetch("/api/zcut/ping", { cache: "no-store" }); if (!r.ok) return; const j = await r.json(); if (j.service !== "zcut") return; } catch { return; }
   bridge.base = location.origin; await bridgeKey(false); bridge.on = true; setBridgeStatus("linked"); bridgeLoop();
 }
+// The editor talks to the site it was opened from; AIs get an address that more AI sandboxes can resolve (the API-only Azure name).
+const AI_ADDRESS = { "ari-zorex.duckdns.org": "https://ari-zorex.spaincentral.cloudapp.azure.com" };
+const aiBase = () => AI_ADDRESS[location.hostname] || bridge.base;
+const aiFallback = () => aiBase() !== bridge.base ? bridge.base : "";
 function aiPrompt() {
   return `You can edit my video in Z_Cut, a browser video editor, through its API.
-Base URL: ${bridge.base}
+Base URL: ${aiBase()}${aiFallback() ? "\n(If that address does not resolve for you, try " + aiFallback() + " instead.)" : ""}
 Send this header on every request: Authorization: Bearer ${bridge.key}
-1. GET ${bridge.base}/api/zcut/help to learn the commands, effects, presets and my current layers.
-2. Use POST ${bridge.base}/api/zcut/run with {"command": "...", "args": {...}} or {"commands": [...]} to edit.
-3. POST ${bridge.base}/api/zcut/snapshot {"time": 1.5} gives you a PNG of a frame so you can check your work.
-4. POST ${bridge.base}/api/zcut/render exports the video and returns a download link.
-Always use layer ids from GET ${bridge.base}/api/zcut/state, never guess them.`;
+0. First GET ${aiBase()}/api/zcut/ping (no key needed). If that fails the problem is the network, not the key.
+1. GET ${aiBase()}/api/zcut/help to learn the commands, effects, presets, graph/curve tools and my current layers.
+2. Use POST ${aiBase()}/api/zcut/run with {"command": "...", "args": {...}} or {"commands": [...]} to edit.
+3. To look at the edit: POST ${aiBase()}/api/zcut/snapshot {"time": 1.5} (one frame), POST ${aiBase()}/api/zcut/contactsheet {"range": "0-10", "count": 8} (a grid of frames), POST ${aiBase()}/api/zcut/report {"range": "0-20"} (cut times and sound levels), or, if you can watch video, POST ${aiBase()}/api/zcut/shortrender {"range": "2-6", "quality": "low"}.
+4. POST ${aiBase()}/api/zcut/render exports the whole video and returns a download link.
+Always use layer ids from GET ${aiBase()}/api/zcut/state, never guess them. If a name is wrong the error suggests the right one: read it and retry.`;
 }
 function openAiLink() {
   sheetKind = "ailink"; sheet.classList.add("wide");
@@ -3323,9 +3328,9 @@ function openAiLink() {
     ${on ? `<p class="ailrow"><span id="aildot" class="aildot" data-st="${bridge.status}"></span><span id="ailstat"></span></p>
     <p class="note" style="margin-top:0">Give an AI (ChatGPT, Claude, the <code>zcut</code> command line tool) this key and it can edit this project while this tab stays open. Anyone with the key can edit, so only share it with AIs you use.</p>
     <div class="field"><label for="ailkey">Link key</label><input id="ailkey" readonly value="${bridge.key}" class="sname" style="width:100%;font-family:ui-monospace,Menlo,monospace"></div>
-    <div class="field"><label for="ailbase">Website</label><input id="ailbase" readonly value="${esc(bridge.base)}" class="sname" style="width:100%"></div>
+    <div class="field"><label for="ailbase">Address for AIs</label><input id="ailbase" readonly value="${esc(aiBase())}" class="sname" style="width:100%"></div>
     <div class="chips"><button class="btn main" data-ailcopy="prompt">Copy prompt for ChatGPT</button><button class="btn" data-ailcopy="key">Copy key</button><button class="btn" data-ailcopy="cli">Copy CLI setup</button><button class="btn" data-ailnew>New key</button></div>
-    <div class="chips"><a class="btn" href="${bridge.base}/api/zcut/openapi.json" target="_blank" rel="noopener">OpenAPI (for a custom GPT)</a><a class="btn" href="${bridge.base}/api/zcut/guide" target="_blank" rel="noopener">API guide</a></div>
+    <div class="chips"><a class="btn" href="${aiBase()}/api/zcut/openapi.json" target="_blank" rel="noopener">OpenAPI (for a custom GPT)</a><a class="btn" href="${aiBase()}/api/zcut/guide" target="_blank" rel="noopener">API guide</a></div>
     <p class="note">Jobs run here so far: ${bridge.jobs}. "New key" disconnects every AI that has the old one.</p>`
     : `<p class="note" style="margin-top:0">AI Link works when Z_Cut is opened from the website (<code>/zcut</code>), because the site relays the AI's commands to this tab. Here you can still use <b>Scripts</b> and the AI guide.</p>`}`;
   sheet.classList.add("on"); if (on) setBridgeStatus(bridge.status);
@@ -3333,7 +3338,7 @@ function openAiLink() {
 async function aiLinkClick(e) {
   const t = e.target.closest("button"); if (!t) return;
   if (t.hasAttribute("data-close")) { sheet.classList.remove("wide"); return closeSheet(); }
-  if (t.dataset.ailcopy) { const txt = { key: bridge.key, prompt: aiPrompt(), cli: `zcut link ${bridge.base} ${bridge.key}` }[t.dataset.ailcopy]; try { await navigator.clipboard.writeText(txt); toast("Copied"); } catch { const i = $("#ailkey"); i.value = txt; i.select(); toast("Select and copy the text in the box"); } return; }
+  if (t.dataset.ailcopy) { const txt = { key: bridge.key, prompt: aiPrompt(), cli: `zcut link ${aiBase()} ${bridge.key}` }[t.dataset.ailcopy]; try { await navigator.clipboard.writeText(txt); toast("Copied"); } catch { const i = $("#ailkey"); i.value = txt; i.select(); toast("Select and copy the text in the box"); } return; }
   if (t.hasAttribute("data-ailnew")) { await bridgeKey(true); toast("New key made. AIs with the old key can't edit any more."); return openAiLink(); }
 }
 async function runScript(code, log = () => {}) {
