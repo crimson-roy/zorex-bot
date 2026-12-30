@@ -26,6 +26,9 @@ So **the Z_Cut tab must stay open** while an AI edits. Each tab has a secret **l
 | GET | `/api/zcut/status` | Needs the link key. Is the editor tab connected? |
 | GET | `/api/zcut/help` | Full guide for the AI: commands, properties, effects, presets, current layers (Markdown). **Read first.** |
 | GET | `/api/zcut/state` | Project JSON (layer ids, timing, effects, keyframes, media) |
+| POST | `/api/zcut/shortrender` | `{"range":"2-6","quality":"draft|low|medium|full"}` → small MP4 of just that range (max 30 s), returns a URL. Needs the editor tab and AI Link. |
+| POST | `/api/zcut/contactsheet` | `{"range":"0-10","count":8}` → one PNG of labelled frames |
+| POST | `/api/zcut/report` | `{"range":"0-20"}` → cuts, markers and sound levels with notes (max 120 s) |
 | POST | `/api/zcut/run` | `{"command","args"}` or `{"commands":[…]}` or `{"script":"…js…"}` |
 | POST | `/api/zcut/upload?name=clip.mp4` | Raw file body → imported and added to the timeline (`&add=0` only imports, `&at=3` places it) |
 | POST | `/api/zcut/import` | `{"url": "https://…/clip.mp4"}` |

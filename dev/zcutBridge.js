@@ -15,7 +15,7 @@ const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_SESSIONS = 500;
 const POLL_WAIT_MS = 25000;
 const ONLINE_MS = 40000;
-const JOB_TIMEOUT = { render: 30 * 60 * 1000, import: 10 * 60 * 1000, default: 3 * 60 * 1000 };
+const JOB_TIMEOUT = { shortrender: 15 * 60 * 1000, contactsheet: 5 * 60 * 1000, report: 5 * 60 * 1000, render: 30 * 60 * 1000, import: 10 * 60 * 1000, default: 3 * 60 * 1000 };
 
 const JOB_KINDS = new Set(["run", "commands", "script", "state", "help", "import", "render", "snapshot"]);
 
@@ -151,6 +151,7 @@ function createZcutBridge(options = {}) {
             }
             if (req.method === "POST" && p === "/api/zcut/import") { const b = await readJson(req); if (!b.url) { json(res, 400, { error: "Send { url } (a direct link to a video, image or audio file). To send a file from your computer use POST /api/zcut/upload." }); return true; } if (needEditor()) return true; const r = await enqueue(s, "import", { url: String(b.url), name: b.name, at: b.at, add: b.add !== false }); json(res, r.ok ? 200 : 422, shapeReply(req, s, r)); return true; }
             if (req.method === "POST" && p === "/api/zcut/render") { const b = await readJson(req); if (needEditor()) return true; const r = await enqueue(s, "render", { comp: b.comp }); json(res, r.ok ? 200 : 422, shapeReply(req, s, r)); return true; }
+            if (req.method === "POST" && (p === "/api/zcut/shortrender" || p === "/api/zcut/contactsheet" || p === "/api/zcut/report")) { const b = await readJson(req); if (needEditor()) return true; const kind = p.slice("/api/zcut/".length); const r = await enqueue(s, kind, { args: b }); json(res, r.ok ? 200 : 422, shapeReply(req, s, r)); return true; }
             if (req.method === "POST" && p === "/api/zcut/snapshot") { const b = await readJson(req); if (needEditor()) return true; const r = await enqueue(s, "snapshot", { time: b.time }); json(res, r.ok ? 200 : 422, shapeReply(req, s, r)); return true; }
             json(res, 404, { error: "Unknown Z_Cut API route. See " + baseUrl(req) + "/api/zcut/guide" }); return true;
         } catch (err) {
@@ -179,6 +180,9 @@ The user opens the editor, taps **AI Link**, and gives you a link key. Send it o
 - \`POST /api/zcut/upload?name=clip.mp4\` — raw file body; imports it and adds it to the timeline (\`&add=0\` to only import).
 - \`POST /api/zcut/snapshot\` — \`{"time":1.5}\` → a PNG link of that frame, so you can look at the edit.
 - \`POST /api/zcut/render\` — exports the work area to MP4 in the browser → a download link.
+- \`POST /api/zcut/shortrender\` — \`{"range":"2-6","quality":"low"}\` renders only that range (max 30 s) at small size → an MP4 link. For AIs that can watch video. Takes a while; wait for the reply.
+- \`POST /api/zcut/contactsheet\` — \`{"range":"0-10","count":8}\` → one PNG of labelled frames, so you can see the whole edit at a glance.
+- \`POST /api/zcut/report\` — \`{"range":"0-20"}\` → cut times, markers and sound levels (peak, loudness, clipping) with plain notes.
 - \`GET  /api/zcut/openapi.json\` — OpenAPI 3.1 spec (for ChatGPT custom GPT Actions).
 
 ## Rules
@@ -211,6 +215,9 @@ function openapi(base) {
             "/api/zcut/run": { post: { operationId: "runCommands", summary: "Run one command, a list of commands, or a JavaScript script in the editor", requestBody: { required: true, content: { "application/json": { schema: { type: "object", properties: { command: { type: "string" }, args: { type: "object", additionalProperties: true }, commands: { type: "array", items: { $ref: "#/components/schemas/Step" } }, script: { type: "string", description: "JavaScript with zcut.run(), zcut.state(), log() and sleep()" } } } } } }, responses: okResp } },
             "/api/zcut/import": { post: { operationId: "importMedia", summary: "Import a video, image or audio file from a direct URL and add it to the timeline", requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["url"], properties: { url: { type: "string" }, name: { type: "string" }, at: { description: "Timeline time to place it" }, add: { type: "boolean", default: true } } } } } }, responses: okResp } },
             "/api/zcut/snapshot": { post: { operationId: "snapshotFrame", summary: "Render one frame to a PNG and return its URL so you can see the edit", requestBody: { content: { "application/json": { schema: { type: "object", properties: { time: { description: "Seconds or timecode; default the playhead" } } } } } }, responses: okResp } },
+            "/api/zcut/shortrender": { post: { operationId: "shortRender", summary: "Render only a short range (max 30 s) at small size to an MP4 and return its URL. Use only if you can watch video.", requestBody: { content: { "application/json": { schema: { type: "object", properties: { range: { type: "string", description: "e.g. 2.5-5 or 00:02-00:05" }, start: {}, end: {}, quality: { type: "string", enum: ["draft", "low", "medium", "full"] } } } } } }, responses: okResp } },
+            "/api/zcut/contactsheet": { post: { operationId: "contactSheet", summary: "One PNG of evenly spaced, timecode-labelled frames of the edit", requestBody: { content: { "application/json": { schema: { type: "object", properties: { range: { type: "string" }, count: { type: "integer", minimum: 2, maximum: 16 }, columns: { type: "integer" }, tileWidth: { type: "integer" } } } } } }, responses: okResp } },
+            "/api/zcut/report": { post: { operationId: "editReport", summary: "Cut times, markers and sound levels (peak, loudness, clipping) for a range (max 120 s)", requestBody: { content: { "application/json": { schema: { type: "object", properties: { range: { type: "string" }, start: {}, end: {} } } } } }, responses: okResp } },
             "/api/zcut/render": { post: { operationId: "renderVideo", summary: "Export the work area to MP4 in the browser and return a download URL (can take minutes)", requestBody: { content: { "application/json": { schema: { type: "object", properties: { comp: { type: "string" } } } } } }, responses: okResp } }
         }
     };

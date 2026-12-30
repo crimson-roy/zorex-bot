@@ -73,6 +73,18 @@ async function main() {
         assert.equal(runBody.check_with, "help");
         assert.match(await (await fetch(base + "/api/zcut/guide")).text(), /ping[\s\S]*getGraph/);
 
+        // preview endpoints reach the editor as their own job kinds with args
+        for (const [route, kind] of [["shortrender", "shortrender"], ["contactsheet", "contactsheet"], ["report", "report"]]) {
+            const np = fetch(base + "/api/zcut/editor/next?wait=5", { headers: auth }).then(r => r.json());
+            await new Promise(resolve => setTimeout(resolve, 100));
+            const rp = fetch(base + "/api/zcut/" + route, { method: "POST", headers: auth, body: JSON.stringify({ range: "1-2" }) });
+            const nx = await np; assert.equal(nx.job.kind, kind); assert.deepEqual(nx.job.args, { range: "1-2" });
+            await fetch(base + "/api/zcut/editor/done", { method: "POST", headers: auth, body: JSON.stringify({ id: nx.job.id, ok: true, result: { start: 1, end: 2 } }) });
+            const rr = await rp; assert.equal(rr.status, 200); assert.equal((await rr.json()).result.start, 1);
+        }
+        const spec = await (await fetch(base + "/api/zcut/openapi.json")).json();
+        for (const route of ["shortrender", "contactsheet", "report"]) assert.ok(spec.paths["/api/zcut/" + route], route + " missing from openapi");
+
         const unauthorized = await fetch(base + "/api/zcut/state");
         assert.equal(unauthorized.status, 401);
 

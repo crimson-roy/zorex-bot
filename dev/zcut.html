@@ -3250,6 +3250,7 @@ async function bridgeJob(job) {
   if (job.kind === "run") return await ZCut.run(job.cmd, job.args || {});
   if (job.kind === "commands") { const out = []; for (const st of job.commands || []) { const name = st.command || st.cmd, args = st.args || {}; try { out.push({ command: name, ok: true, result: jsonSafe(await ZCut.run(name, args)) }); } catch (err) { out.push({ command: name, ok: false, error: err.message, ...errHint(err) }); throw Object.assign(new Error(`Step ${out.length} (${name}) failed: ${err.message}`), { partial: out, didYouMean: err.didYouMean }); } } return out; }
   if (job.kind === "script") { const lines = []; const r = await runScript(job.code, (...a) => lines.push(a.map(x => typeof x === "string" ? x : JSON.stringify(x)).join(" "))); return { result: jsonSafe(r), log: lines }; }
+  if (job.kind === "shortrender" || job.kind === "contactsheet" || job.kind === "report") return await ZCut.run({ shortrender: "shortRender", contactsheet: "contactSheet", report: "report" }[job.kind], job.args || {});
   if (job.kind === "state") return ZCut.state();
   if (job.kind === "help") return ZCut.help();
   if (job.kind === "import") {
@@ -4668,11 +4669,11 @@ function avcCodec(w, h) { const mbs = Math.ceil(w / 16) * Math.ceil(h / 16); ret
 async function exportComp(q) {
   const comp = project.comps[q.comp];
   openComp(q.comp); view = "queue"; renderTabs();
-  const oldRes = $("#res").value; $("#res").value = "1"; playScale = 1; setCanvas();
+  const oldRes = $("#res").value; $("#res").value = q.res || "1"; playScale = 1; setCanvas();
   const fps = comp.fps || 30, range = waRange(), from = range.a, dur = range.b - range.a, frames = Math.max(1, Math.round(dur * fps));
   const W = cv.width - (cv.width % 2), H = cv.height - (cv.height % 2);
   if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
-  const vcfg = { codec: avcCodec(W, H), width: W, height: H, bitrate: Math.round(Math.min(80e6, Math.max(10e6, W * H * fps * 0.3))), framerate: fps, avc: { format: "avc" } };
+  const vcfg = { codec: avcCodec(W, H), width: W, height: H, bitrate: q.short ? Math.round(Math.min(8e6, Math.max(1.5e6, W * H * fps * 0.15))) : Math.round(Math.min(80e6, Math.max(10e6, W * H * fps * 0.3))), framerate: fps, avc: { format: "avc" } };
   if (!(await VideoEncoder.isConfigSupported(vcfg)).supported) { vcfg.codec = "avc1.42E034"; if (!(await VideoEncoder.isConfigSupported(vcfg)).supported) throw new Error("This browser can't encode H.264 video at " + W + "×" + H); }
   q.status = "Mixing sound"; renderQueue();
   let audio = null; try { audio = await mixAudio(q.comp, from, range.b); } catch (err) { console.warn("audio", err); }
@@ -5350,6 +5351,71 @@ document.addEventListener("pointerdown", hideTip, true);
 // ---------- AI control: every editor action as a command (for Ari) ----------
 // window.ZCut.run("split", { layer: "<id>", time: 2.5 }) · window.ZCut.state() · window.ZCut.commands()
 // Inside an iframe: postMessage({ zcut: "split", args: {...}, id: 1 }) → replies { zcutReply: 1, ok, result }
+// <previewcmds>
+// Preview tools for AI: a short low-res render, a contact sheet of frames, and a sound/cuts report.
+const PREVIEW_RES = { draft: "0.25", low: "0.3333", medium: "0.5", full: "1" }, SHORT_MAX = 30, SHEET_MAX = 16, REPORT_MAX = 120;
+function previewRange(a, max, whole) {
+  const d = duration(); let s0 = a.start, e0 = a.end;
+  if (typeof a.range === "string") { const m = a.range.split(/\s*[-–]\s*/); if (m.length === 2 && m[0] && m[1]) { s0 = m[0]; e0 = m[1]; } else throw new Error('range must look like "2.5-5" or "00:02-00:05"'); }
+  let s = s0 === undefined ? (whole ? 0 : T) : parseTime(s0), e = e0 === undefined ? (whole ? d : s + Math.min(5, Math.max(0.1, d - s))) : parseTime(e0);
+  if (!isFinite(s) || !isFinite(e)) throw new Error("start and end must be times (seconds, timecode or 45f)");
+  s = clamp(s, 0, d); e = clamp(e, 0, d);
+  if (!(e > s)) throw new Error(`end must be after start; the comp is ${d.toFixed(2)}s long`);
+  if (e - s > max + 1e-6) throw new Error(`that range is ${(e - s).toFixed(1)}s and the limit here is ${max}s; ask for a shorter range`);
+  return [+s.toFixed(3), +e.toFixed(3)];
+}
+const needLink = () => { if (!bridge.on) throw new Error("Turn on AI Link (Menu > AI Link) so the file can be sent to the site"); };
+const dbOf = x => x > 1e-6 ? +(20 * Math.log10(x)).toFixed(1) : -120;
+async function shortRender(a) {
+  needLink(); if (!window.VideoEncoder || !window.Mp4Muxer) throw new Error("This browser can't export video. Open the editor in Chrome or Edge.");
+  if (rendering || exporting) throw new Error("A render is already running");
+  const [s0, e0] = previewRange(a, SHORT_MAX), qk = a.quality === undefined ? "low" : String(a.quality);
+  const res = PREVIEW_RES[qk] || Object.values(PREVIEW_RES).find(v => +v === +qk); if (!res) throw unknownName("quality", qk, Object.keys(PREVIEW_RES), "Use draft, low, medium or full.");
+  const comp = a.comp && project.comps[a.comp] ? a.comp : cur, k = project.comps[comp], oldWa = k.wa, oldCur = cur, oldT = T, oldView = view;
+  const q = { comp, status: "Queued", p: 0, fmt: "MP4", res, short: true }; queue.push(q); rendering = q; k.wa = { a: s0, b: e0 };
+  try { await exportComp(q); }
+  finally { rendering = null; if (oldWa) k.wa = oldWa; else delete k.wa; const i = queue.indexOf(q); if (i >= 0) queue.splice(i, 1); if (cur !== oldCur) openComp(oldCur); view = oldView; renderQueue(); renderTabs(); seek(oldT); render(); }
+  if (!q.blob) throw new Error("The render produced no file");
+  return { __file: await bridgeUpload(q.blob, `preview-${s0}-${e0}.mp4`), start: s0, end: e0, seconds: +(e0 - s0).toFixed(3), quality: qk, info: q.fmt, bytes: q.blob.size };
+}
+async function contactSheet(a) {
+  needLink(); const [s, e] = previewRange(a, 36000, true);
+  const count = clamp(Math.floor(+a.count || 8), 2, SHEET_MAX), oldT = T, wasPlaying = playing; if (playing) setPlaying(false);
+  const tileW = clamp(Math.floor(+a.tileWidth || 320), 120, 540), tileH = Math.round(tileW * cv.height / cv.width), tall = tileH > tileW;
+  const cols = clamp(Math.floor(+a.columns || (tall ? Math.min(count, 4) : Math.min(count, 3))), 1, count), rows = Math.ceil(count / cols), pad = 6;
+  const sheet = document.createElement("canvas"); sheet.width = cols * (tileW + pad) + pad; sheet.height = rows * (tileH + pad) + pad; const x = sheet.getContext("2d"); x.fillStyle = "#14171c"; x.fillRect(0, 0, sheet.width, sheet.height);
+  const times = [], last = Math.max(s, e - 1 / FPS);
+  try {
+    for (let i = 0; i < count; i++) {
+      const t = +(count === 1 ? s : s + (last - s) * i / (count - 1)).toFixed(3); seek(t); render(); await nextFrame(); await new Promise(r => setTimeout(r, 350)); render(); await nextFrame();
+      const cx = pad + (i % cols) * (tileW + pad), cy = pad + Math.floor(i / cols) * (tileH + pad);
+      x.drawImage(cv, cx, cy, tileW, tileH); const label = (i + 1) + "  " + timecode(t); x.font = "bold 13px sans-serif"; const w = x.measureText(label).width + 10;
+      x.fillStyle = "rgba(0,0,0,.65)"; x.fillRect(cx, cy + tileH - 22, w, 22); x.fillStyle = "#fff"; x.fillText(label, cx + 5, cy + tileH - 7);
+      times.push({ n: i + 1, time: t, timecode: timecode(t) });
+    }
+  } finally { seek(oldT); render(); if (wasPlaying) setPlaying(true); }
+  const blob = await new Promise(r => sheet.toBlob(r, "image/png")); if (!blob) throw new Error("Couldn't build the contact sheet");
+  return { __file: await bridgeUpload(blob, `sheet-${s}-${e}.png`), start: s, end: e, columns: cols, rows, tile: { width: tileW, height: tileH }, frames: times };
+}
+async function editReport(a) {
+  const [s, e] = previewRange(a, REPORT_MAX, true), k = project.comps[cur];
+  const cuts = [...new Set(L().flatMap(c => [c.start, c.start + c.dur]).filter(t => t > s + 1e-3 && t < e - 1e-3).map(t => +t.toFixed(3)))].sort((p, q) => p - q);
+  const out = { comp: cur, name: k.name, start: s, end: e, seconds: +(e - s).toFixed(3), layersInRange: L().filter(c => c.start < e && c.start + c.dur > s).length, cuts, markers: markers().filter(m => m.t >= s && m.t <= e).map(m => +m.t.toFixed(3)), audio: { hasSound: false } };
+  let buf = null; try { buf = await mixAudio(cur, s, e); } catch (err) { out.audioError = String(err.message || err); }
+  if (!buf) return out;
+  const chans = Array.from({ length: buf.numberOfChannels }, (_, i) => buf.getChannelData(i)), n = buf.length, rate = buf.sampleRate, seconds = [];
+  let peak = 0, sq = 0, cnt = 0, hot = 0, over = 0;
+  for (let off = 0; off < n; off += rate) {
+    const end = Math.min(n, off + rate); let p = 0, q2 = 0, c2 = 0;
+    for (const d of chans) for (let i = off; i < end; i++) { const v = Math.abs(d[i]); if (v > p) p = v; q2 += v * v; c2++; if (v >= 0.999) hot++; if (v > 1) over++; }
+    peak = Math.max(peak, p); sq += q2; cnt += c2; seconds.push({ t: +(s + off / rate).toFixed(2), peakDb: dbOf(p), rmsDb: dbOf(Math.sqrt(q2 / (c2 || 1))) });
+  }
+  const rms = dbOf(Math.sqrt(sq / (cnt || 1))), clippedPct = +(hot / (cnt || 1) * 100).toFixed(2), overPct = +(over / (cnt || 1) * 100).toFixed(2);
+  const notes = []; if (peak > 1) notes.push(`the mix goes over full scale (${dbOf(peak)} dB) in ${overPct}% of samples: it will distort/clip when exported; lower the volume of loud layers`); if (clippedPct > 0.5) notes.push(clippedPct + "% of samples sit at full scale: audible crackle likely"); if (rms > -10) notes.push("very loud average level (" + rms + " dB RMS); streaming apps will turn it down"); if (rms < -35) notes.push("very quiet average level"); if (!notes.length) notes.push("level looks healthy");
+  out.audio = { hasSound: true, peakDb: dbOf(peak), rmsDb: rms, clippedPercent: clippedPct, overFullScalePercent: overPct, notes, perSecond: seconds };
+  return out;
+}
+// </previewcmds>
 // <graphcmds>
 // Graph workflow for AI: read keyframes + curves, edit single keys, save named curves. Every input is checked and errors say what is wrong.
 const CURVE_LIMITS = { x: [0, 1], y: [-3, 4] }, EASE_NAMES = { linear: "linear", ease: "ease", easy: "ease", hold: "hold" };
@@ -5435,6 +5501,9 @@ const CMD = {
   ease: a => { const [c] = pick(a); needProp(c, a.prop); const ks = (c.props[a.prop] || { keys: [] }).keys.filter(k => a.time === undefined || near(c.start + k.t, parseTime(a.time))); selKeys.clear(); for (const q of ks) selKeys.set(q, { id: c.id, k: a.prop }); keyAction({ easy: "kease", ease: "kease", in: "keasein", out: "keaseout", linear: "klinear", hold: "khold" }[a.ease] || "kease"); return ks.length; },
   workArea: a => { const k = project.comps[cur]; commit(); if (a.reset) delete k.wa; else k.wa = { a: parseTime(a.start ?? 0), b: parseTime(a.end ?? duration()) }; render(); return waRange(); },
   trimToWorkArea: () => trimToWorkArea(),
+  shortRender: async a => shortRender(a),
+  contactSheet: async a => contactSheet(a),
+  report: async a => editReport(a),
   // ---- graph workflow (see "Graph and curves" in the guide) ----
   getGraph: a => { const [c] = pick(a); const samples = Math.min(60, Math.max(0, Math.floor(+a.samples || 0))); const names = a.prop ? (needProp(c, a.prop), [a.prop]) : Object.keys(c.props).filter(k => c.props[k].keys.length); return { layer: c.id, graphs: names.filter(k => c.props[k] && c.props[k].keys.length).map(k => graphOf(c, k, samples)) }; },
   setKey: a => {
@@ -5522,6 +5591,9 @@ const CMD_DOCS = {
   show: ["{ layer?, props: [\"p\",\"s\",\"r\",\"t\",\"a\"] }", "Show property rows in the timeline."], toggle: ["{ layer, switch: eye|solo|lock|mb|td, on? }", "Layer switches (td = 3D)."],
   filter: ["{ layer, name }", "Colour preset: " + Object.keys(FILTERS).join(", ")], addEffect: ["{ layer, effect, params?, colors? }", "Add an effect (see Effects below). Returns the effect id."],
   setEffect: ["{ layer, effect, param, value, time?, keyframe? }", "Change or keyframe an effect setting (effect = id or type)."], removeEffect: ["{ layer, effect }", ""],
+  shortRender: ["{ range?: \"2.5-5\" | start?, end?, quality?: draft|low|medium|full, comp? }", "Render ONLY that range (max 30 s) at small size to an MP4 and return its url; the playhead and work area are left as they were. Needs AI Link. Use the /shortrender endpoint (a long call). Default: 5 s from the playhead, quality low."],
+  contactSheet: ["{ range?|start?, end?, count?: 2-16, columns?, tileWidth? }", "One PNG with evenly spaced frames, each labelled with its timecode, so you can see the whole edit at a glance. Default: whole comp, 8 frames. Needs AI Link."],
+  report: ["{ range?|start?, end? }", "Facts about the range (max 120 s): cut times, markers, and the mixed sound: peakDb, rmsDb, clippedPercent, overFullScalePercent, per-second levels and plain notes (clipping/too loud/too quiet)."],
   getGraph: ["{ layer?, prop?, samples? }", "Read the graph: every keyframe (time, value, ease, the 4-number curve of the segment after it, customCurve) for one property or all animated ones. samples: 2-60 adds values along the animation so you can see its shape."],
   setKey: ["{ layer, prop, time, value?, newTime?, ease?: linear|ease|hold, curve?: [x1,y1,x2,y2] | name | null }", "Edit ONE existing keyframe: change its value, move it in time, set its ease, or give the segment after it a custom curve (null removes the custom curve). Returns the key."],
   deleteKey: ["{ layer, prop, time }", "Delete the keyframe at that time. Returns how many remain."],
@@ -5574,6 +5646,12 @@ ${st.effects.map(e => `- \`${e.id}\` ${e.name} [${e.category}]: ${e.params.map(p
 ## Ease curves
 ${st.curves.join(", ")}
 
+## Looking at your edit
+- \`snapshot\` (one frame) and \`contactSheet\` (a labelled grid of frames) give you images; use these if you cannot watch video.
+- \`shortRender { range: "2-6", quality: "low" }\` renders just that range at small size to an MP4 and returns a url. Only use it if you can actually watch video. Max 30 s. It does not change your playhead or work area.
+- \`report { range }\` gives numbers: cut times, markers and the sound level (peak, loudness, clipping). Check it before telling the user the sound is fine.
+- These need AI Link on, and they take time: wait for the reply.
+
 ## Graph and curves
 A curve is four numbers [x1,y1,x2,y2]: a cubic Bezier from (0,0) to (1,1). x1,x2 are time (0-1), y1,y2 are progress; y above 1 or below 0 overshoots. Examples: [0.16,1,0.3,1] fast then settle, [0.34,1.56,0.64,1] small overshoot, [0,0,1,1] straight line.
 1. \`getGraph { layer, prop, samples: 20 }\` first, to see the keyframes and the shape that exists.
@@ -5606,7 +5684,7 @@ addEventListener("message", async e => {
   const d = e.data;
   if (d && typeof d.zcutScript === "string") { const lines = []; let reply; try { const r = await runScript(d.zcutScript, (...a) => lines.push(a.join(" "))); reply = { zcutReply: d.id ?? true, ok: true, result: r, log: lines }; } catch (err) { reply = { zcutReply: d.id ?? true, ok: false, error: err.message, ...errHint(err), log: lines }; } try { e.source && e.source.postMessage(JSON.parse(JSON.stringify(reply)), "*"); } catch {} return; }
   if (!d || typeof d.zcut !== "string") return;
-  let reply; try { reply = { zcutReply: d.id ?? true, ok: true, result: ZCut.run(d.zcut, d.args || {}) }; } catch (err) { reply = { zcutReply: d.id ?? true, ok: false, error: err.message, ...errHint(err) }; }
+  let reply; try { reply = { zcutReply: d.id ?? true, ok: true, result: await ZCut.run(d.zcut, d.args || {}) }; } catch (err) { reply = { zcutReply: d.id ?? true, ok: false, error: err.message, ...errHint(err) }; }
   try { e.source && e.source.postMessage(JSON.parse(JSON.stringify(reply)), "*"); } catch {}
 });
 
