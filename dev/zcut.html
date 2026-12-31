@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>Z_Cut editor</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;600;700;800&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;600;700;800&family=Bebas+Neue&family=Anton&family=Archivo+Black&family=Oswald:wght@500;700&family=Permanent+Marker&family=Caveat:wght@500;700&family=Pacifico&family=Playfair+Display:wght@700;900&family=Bangers&family=Special+Elite&family=Lobster&display=swap" rel="stylesheet">
 <style>
 /* VOICE: a focused night-time editing bay, quiet chrome, the footage is the hero
    IDEA: a cutting bench: lit monitor over stacked layers that slide under a fixed blade (the playhead)
@@ -2106,6 +2106,45 @@ area.addEventListener("drop", async e => {
   if (e.dataTransfer.files.length) { const files = [...e.dataTransfer.files]; for (const f of files) { const id = await addMedia(f); if (id) addToTimeline(id, time, index); } renderProject(); }
 });
 let canvasTimer; function setCanvasSoon() { clearTimeout(canvasTimer); canvasTimer = setTimeout(fitCanvas, 50); }
+// <textstyle>
+const TEXT_FONTS = {
+  "Manrope": { css: "Manrope, sans-serif", w: 800, kind: "clean" }, "Bebas Neue": { css: "'Bebas Neue', sans-serif", w: 400, kind: "block" }, "Anton": { css: "Anton, sans-serif", w: 400, kind: "block" },
+  "Archivo Black": { css: "'Archivo Black', sans-serif", w: 400, kind: "block" }, "Oswald": { css: "Oswald, sans-serif", w: 700, kind: "block" }, "Bangers": { css: "Bangers, cursive", w: 400, kind: "comic" },
+  "Permanent Marker": { css: "'Permanent Marker', cursive", w: 400, kind: "handwritten" }, "Caveat": { css: "Caveat, cursive", w: 700, kind: "handwritten" }, "Pacifico": { css: "Pacifico, cursive", w: 400, kind: "script" },
+  "Lobster": { css: "Lobster, cursive", w: 400, kind: "script" }, "Playfair Display": { css: "'Playfair Display', serif", w: 900, kind: "serif" }, "Special Elite": { css: "'Special Elite', monospace", w: 400, kind: "typewriter" }
+};
+const TEXT_STYLE_KEYS = ["font", "weight", "italic", "caps", "align", "spacing", "lineH", "strokeColor", "strokeW", "shadowColor", "shadowBlur", "shadowX", "shadowY", "glow"];
+const textFontOf = t => TEXT_FONTS[t.font] || TEXT_FONTS.Manrope;
+const textCss = t => `${t.italic ? "italic " : ""}${t.weight || textFontOf(t).w} ${t.size}px ${textFontOf(t).css}`;
+const textLinesOf = t => String(t.caps ? t.content.toUpperCase() : t.content).split("\n");
+const textMeasureCtx = document.createElement("canvas").getContext("2d");
+function textBox(t) {                                      // size of the text block at 100% scale
+  const g = textMeasureCtx; g.font = textCss(t); if ("letterSpacing" in g) g.letterSpacing = ((t.spacing || 0) * t.size / 100) + "px";
+  const lines = textLinesOf(t), w = Math.max(...lines.map(l => g.measureText(l).width), 1), lh = t.size * (t.lineH || 1.15);
+  return [Math.max(60, w + t.size * 0.2), Math.max(t.size * 1.2, lines.length * lh)];
+}
+function drawTextClip(g2, t) {
+  g2.font = textCss(t); g2.textBaseline = "middle"; g2.lineJoin = "round";
+  if ("letterSpacing" in g2) g2.letterSpacing = ((t.spacing || 0) * t.size / 100) + "px";
+  const lines = textLinesOf(t), lh = t.size * (t.lineH || 1.15), y0 = -(lines.length - 1) * lh / 2, align = t.align || "center";
+  const mw = Math.max(...lines.map(l => g2.measureText(l).width)), ax = align === "left" ? -mw / 2 : align === "right" ? mw / 2 : 0; g2.textAlign = align;
+  const sc = t.strokeColor || "#000000aa", sw = (t.strokeW ?? 8.3) * t.size / 100, k = t.size / 100;
+  const pass = fn => lines.forEach((l, i) => fn(l, ax, y0 + i * lh));
+  if (t.shadowColor && (t.shadowBlur || t.shadowX || t.shadowY)) { g2.save(); g2.shadowColor = t.shadowColor; g2.shadowBlur = (t.shadowBlur || 0) * k; g2.shadowOffsetX = (t.shadowX || 0) * k; g2.shadowOffsetY = (t.shadowY || 0) * k; g2.fillStyle = t.color; pass((l, x, y) => g2.fillText(l, x, y)); g2.restore(); }
+  if (t.glow > 0) { g2.save(); g2.shadowColor = t.color; g2.shadowBlur = t.glow * k * 0.6; g2.fillStyle = t.color; for (let n = 0; n < 2; n++) pass((l, x, y) => g2.fillText(l, x, y)); g2.restore(); }
+  if (sw > 0) { g2.lineWidth = sw; g2.strokeStyle = sc; pass((l, x, y) => g2.strokeText(l, x, y)); }
+  g2.fillStyle = t.color; pass((l, x, y) => g2.fillText(l, x, y));
+}
+const textFontsReady = new Set();
+function ensureTextFonts(list) {                           // canvas draws a fallback until the font file has loaded; wait for it
+  const jobs = []; for (const t of list) { const css = textCss({ ...t, size: 48 }); if (textFontsReady.has(css)) continue; jobs.push(document.fonts.load(css, t.content || "Aa").then(() => textFontsReady.add(css)).catch(() => {})); }
+  return Promise.all(jobs);
+}
+const allTextStyles = () => Object.values(project.comps).flatMap(cp => (cp.layers || []).filter(l => l.type === "text").map(l => l.text));
+function textFontCheck(c) {                                // after an edit: load the font, then redraw
+  ensureTextFonts([c.text]).then(() => { render(); });
+}
+// </textstyle>
 function addText() {
   commit();
   const c = newLayer({ type: "text", name: "Text", start: T, text: { content: "Your text", size: 96, color: "#ffffff" } });
@@ -3805,7 +3844,7 @@ function markerLinesHTML(pad) { return markers().map(m => `<div class="mkline" s
 const canFrame = c => c && (c.type === "video" || c.type === "image" || c.type === "comp");
 function baseSize(c) {                                    // the clip's size on the canvas at 100% scale
   const W = +cv.dataset.w, H = +cv.dataset.h; if (c.type === "comp" || c.type === "adjust") return [W, H];
-  if (c.type === "text") return [Math.max(60, c.text.size * 0.62 * c.text.content.length), c.text.size * 1.2];
+  if (c.type === "text") return textBox(c.text);
   const m = media[c.media] || (zcutMediaManifest || []).find(x => x.id === c.media) || {}, sw = m.w || m.width || W, sh = m.h || m.height || H, k = Math.min(W / sw, H / sh);
   return [sw * k, sh * k];
 }
@@ -4699,6 +4738,7 @@ async function mixAudio(compId, from, to) {
 function avcCodec(w, h) { const mbs = Math.ceil(w / 16) * Math.ceil(h / 16); return mbs <= 8192 ? "avc1.640028" : mbs <= 22080 ? "avc1.640033" : "avc1.640034"; }
 async function exportComp(q) {
   const comp = project.comps[q.comp];
+  await ensureTextFonts(allTextStyles());
   openComp(q.comp); view = "queue"; renderTabs();
   const oldRes = $("#res").value; $("#res").value = q.res || "1"; playScale = 1; setCanvas();
   const fps = comp.fps || 30, range = waRange(), from = range.a, dur = range.b - range.a, frames = Math.max(1, Math.round(dur * fps));
@@ -4875,7 +4915,7 @@ function openSheet(kind) {
   if (kind === "volume") body = head("Volume") + propRows(c, PROPS.audio);
   if (kind === "remap" && c.remap) body = head("Time remap") + propRows(c, PROPS.remap) + `<div class="chips"><button class="chip" data-rp="normal">Normal</button><button class="chip" data-rp="ramp">Speed ramp</button><button class="chip" data-rp="reverse">Reverse</button><button class="chip" data-rp="hold">Hold from here</button></div><p class="note">Each keyframe says which moment of the source shows at that point of the layer. Keys closer together = faster, further apart = slower, a later key with an earlier time = reverse. Set keys to Ease for smooth ramps.</p><div class="chips"><button class="chip" data-rp="off">Turn off time remap</button></div>`;
   if (kind === "speed") body = c.remap ? head("Speed") + `<p class="note">This layer uses Time Remap. Change speed with its keyframes, or turn Time Remap off first.</p>` : head("Speed") + `<div class="field"><label for="spd">Speed <b id="spdv">${c.speed.toFixed(2)}x</b> · length <b id="spdl">${c.dur.toFixed(1)}s</b></label><input id="spd" type="range" min="-2.3" max="2.3" step="0.01" value="${Math.log(c.speed)}" style="accent-color:var(--blade)"></div><div class="chips">${[0.25, 0.5, 1, 1.5, 2, 4].map(s => `<button class="chip${Math.abs(c.speed - s) < 0.01 ? " on" : ""}" data-sp="${s}">${s}x</button>`).join("")}</div><p class="note">Time stretch: the layer gets longer or shorter and its keyframes stretch with it.</p>`;
-  if (kind === "text" && c.type === "text") body = head("Text") + `<div class="field"><label for="txt">Text</label><input id="txt" type="text" value="${esc(c.text.content)}"></div><div class="field"><label for="tsz">Size</label><input id="tsz" type="range" min="24" max="300" value="${c.text.size}" style="accent-color:var(--blade)"></div><div class="chips">${["#ffffff", "#ffd34d", "#ff5a3c", "#3fd0ff", "#111111"].map(col => `<button class="chip${c.text.color === col ? " on" : ""}" data-col="${col}" style="background:${col};width:34px;padding:0" aria-label="Colour ${col}"></button>`).join("")}</div>`;
+  if (kind === "text" && c.type === "text") body = head("Text") + `<div class="field"><label for="txt">Text</label><textarea id="txt" rows="2" style="width:100%;resize:vertical">${esc(c.text.content)}</textarea></div><div class="field"><label for="tsz">Size</label><input id="tsz" type="range" min="24" max="300" value="${c.text.size}" style="accent-color:var(--blade)"></div><div class="chips">${["#ffffff", "#ffd34d", "#ff5a3c", "#3fd0ff", "#111111"].map(col => `<button class="chip${c.text.color === col ? " on" : ""}" data-col="${col}" style="background:${col};width:34px;padding:0" aria-label="Colour ${col}"></button>`).join("")}</div>${`<div class="field"><label>Font</label><select data-tk="font">${Object.keys(TEXT_FONTS).map(f => `<option value="${f}"${(c.text.font || "Manrope") === f ? " selected" : ""}>${f} (${TEXT_FONTS[f].kind})</option>`).join("")}</select></div><div class="chips"><button class="chip${c.text.caps ? " on" : ""}" data-tt="caps">CAPS</button><button class="chip${c.text.italic ? " on" : ""}" data-tt="italic">Italic</button>${["left", "center", "right"].map(a => `<button class="chip${(c.text.align || "center") === a ? " on" : ""}" data-ta="${a}">${a}</button>`).join("")}</div><div class="field"><label>Letter spacing</label><input type="range" data-tk="spacing" min="-10" max="60" step="1" value="${c.text.spacing ?? 0}" style="accent-color:var(--blade)"></div><div class="field"><label>Line height</label><input type="range" data-tk="lineH" min="0.7" max="2" step="0.05" value="${c.text.lineH ?? 1.15}" style="accent-color:var(--blade)"></div><div class="field"><label>Outline</label><input type="range" data-tk="strokeW" min="0" max="30" step="0.5" value="${c.text.strokeW ?? 8.3}" style="accent-color:var(--blade)"></div><div class="field"><label>Shadow blur</label><input type="range" data-tk="shadowBlur" min="0" max="80" step="1" value="${c.text.shadowBlur ?? 0}" style="accent-color:var(--blade)"></div><div class="field"><label>Shadow X</label><input type="range" data-tk="shadowX" min="-60" max="60" step="1" value="${c.text.shadowX ?? 0}" style="accent-color:var(--blade)"></div><div class="field"><label>Shadow Y</label><input type="range" data-tk="shadowY" min="-60" max="60" step="1" value="${c.text.shadowY ?? 0}" style="accent-color:var(--blade)"></div><div class="field"><label>Glow</label><input type="range" data-tk="glow" min="0" max="100" step="1" value="${c.text.glow ?? 0}" style="accent-color:var(--blade)"></div><div class="field"><label>Shadow colour</label><input type="color" data-tk="shadowColor" value="${c.text.shadowColor || "#000000"}"></div><div class="field"><label>Outline colour</label><input type="color" data-tk="strokeColor" value="${(c.text.strokeColor || "#000000").slice(0, 7)}"></div>`}`;
   if (!body) return closeSheet();
   sheet.innerHTML = body; sheet.classList.add("on");
 }
@@ -4911,6 +4951,8 @@ sheet.addEventListener("click", e => {
   else if (t.dataset.filter) { commit(); const f = FILTERS[t.dataset.filter]; for (const [k] of PROPS.effects) setValue(c, k, f[k] ?? DEF[k]); }
   else if (t.dataset.sp) { commit(); setSpeed(c, +t.dataset.sp); }
   else if (t.dataset.col) { commit(); c.text.color = t.dataset.col; }
+  else if (t.dataset.tt) { commit(); c.text[t.dataset.tt] = !c.text[t.dataset.tt]; textFontCheck(c); }
+  else if (t.dataset.ta) { commit(); c.text.align = t.dataset.ta; }
   else if (t.dataset.rp) { commit(); if (t.dataset.rp === "off") { c.in = srcTime(c, 0); c.remap = false; delete c.props.remap; render(); return closeSheet(); } remapPreset(c, t.dataset.rp); }
   render(); openSheet(sheetKind);
 });
@@ -4924,6 +4966,7 @@ sheet.addEventListener("input", e => {
   if (el.dataset.s) { const dd = PDEF[el.dataset.s], val = el.type === "checkbox" ? (el.checked ? 1 : 0) : +el.value; setValue(c, el.dataset.s, val); el.closest(".prop").querySelector("output").textContent = isToggleP(dd) || choiceOpts(dd) ? fmtVal(val, dd) : (Math.round(val * 100) / 100) + dd[5]; if (el.type === "checkbox" || el.tagName === "SELECT") sliding = false; }
   if (el.id === "spd") { setSpeed(c, +Math.exp(+el.value).toFixed(2)); $("#spdv").textContent = c.speed.toFixed(2) + "x"; $("#spdl").textContent = c.dur.toFixed(1) + "s"; }
   if (el.id === "txt") c.text.content = el.value || " ";
+  if (el.dataset.tk && c.type === "text") { const k = el.dataset.tk; c.text[k] = el.type === "range" ? +el.value : el.value; if (k === "font") textFontCheck(c); }
   if (el.id === "tsz") c.text.size = +el.value;
 });
 sheet.addEventListener("change", () => { if (["compile", "project", "compset", "fxbrowse", "scripts", "ailink", "color", "curves", "savepreset"].includes(sheetKind)) return; sliding = false; render(); if (sheetKind !== "text") openSheet(sheetKind); });
@@ -5194,8 +5237,7 @@ function drawLayer(g2, c, local, W, H, depth = 0) {
     return;
   }
   if (c.type === "text") {
-    g2.font = `800 ${c.text.size}px Manrope, sans-serif`; g2.textAlign = "center"; g2.textBaseline = "middle";
-    g2.lineWidth = c.text.size / 12; g2.strokeStyle = "#000a"; g2.strokeText(c.text.content, 0, 0); g2.fillStyle = c.text.color; g2.fillText(c.text.content, 0, 0); return;
+    drawTextClip(g2, c.text); return;
   }
   if (c.type === "comp") {                              // a compiled comp: render its layers into its own canvas, then place it like footage
     if (depth > 6) return;
@@ -5560,7 +5602,7 @@ const CMD = {
   reverseKeys: a => { const [c] = pick(a); needProp(c, a.prop); selKeys.clear(); for (const q of (c.props[a.prop] || { keys: [] }).keys) selKeys.set(q, { id: c.id, k: a.prop }); keyAction("kreverse"); },
   toggle: a => { const [c] = pick(a); commit(); c.sw[a.switch] = a.on ?? !c.sw[a.switch]; render(); },
   filter: a => { const [c] = pick(a); const f = FILTERS[a.name]; if (!f) throw unknownName("filter", a.name, Object.keys(FILTERS)); commit(); for (const [k] of PROPS.effects) setValue(c, k, f[k] ?? DEF[k]); render(); },
-  text: a => { atTime(a); addText(); const c = sel(); Object.assign(c.text, { content: a.content ?? c.text.content, size: a.size ?? c.text.size, color: a.color ?? c.text.color }); render(); closeSheet(); return c.id; },
+  text: a => { atTime(a); const st = textArgs(a); addText(); const c = sel(); Object.assign(c.text, st); ensureTextFonts([c.text]).then(() => render()); render(); closeSheet(); return c.id; },
   add: a => addToTimeline(a.comp ? "comp:" + a.comp : a.media, a.time !== undefined ? parseTime(a.time) : T, a.index || 0),
   show: a => { pick(a); showProps(a.props.map(x => SHORT[x] || [x]).flat(), !!a.add); },
   addEffect: a => { const [c] = pick(a); if (!c) throw new Error("Select a layer or pass layer"); if (!FX[a.effect]) throw unknownName("effect", a.effect, fxOptions()); const names = FX[a.effect].p.map(p => p[0]); for (const k of Object.keys(a.params || {})) if (!names.includes(k)) throw unknownName("parameter", k, names, `${a.effect} parameters: ${names.join(", ")}.`); const id = addEffect(c, a.effect); for (const [k, v] of Object.entries(a.params || {})) setValue(c, `fx:${id}:${k}`, +v); const inst = c.fx.find(i => i.id === id); if (a.color) (inst.col ||= {}).color = a.color; if (a.colors) inst.col = { ...(inst.col || {}), ...a.colors }; render(); return id; },
@@ -5604,7 +5646,76 @@ Object.assign(CMD, {
   fit: a => frameClips("fit", !a.layer && !a.layers && !targets().length || !!a.all), fill: a => frameClips("fill", !a.layer && !a.layers && !targets().length || !!a.all)
 });
 CMD.timeStretch = a => { const list = pick(a), f = +a.factor; if (!isFinite(f) || Math.abs(f) < 0.01) throw new Error("factor must be a percentage, e.g. 200 (half speed) or -100 (reverse)"); atTime(a); commit(); for (const c of list) stretchLayer(c, f, a.hold || "start"); render(); return list.map(c => ({ id: c.id, start: c.start, dur: c.dur })); };
+// <textcmds>
+function textArgs(a) {                                     // validate text style arguments; returns only what was given
+  const o = {};
+  if (a.content !== undefined) o.content = String(a.content).slice(0, 2000);
+  if (a.size !== undefined) { if (!isFinite(+a.size) || +a.size < 8 || +a.size > 1200) throw new Error("size must be 8 to 1200"); o.size = +a.size; }
+  if (a.color !== undefined) { if (!/^#[0-9a-f]{3,8}$/i.test(String(a.color))) throw new Error('color must look like "#ffd34d"'); o.color = String(a.color); }
+  if (a.font !== undefined) { if (!TEXT_FONTS[a.font]) throw unknownName("font", a.font, Object.keys(TEXT_FONTS), "Fonts: " + Object.keys(TEXT_FONTS).join(", ") + ". Use listFonts for styles."); o.font = a.font; }
+  const num = { weight: [100, 900], spacing: [-20, 100], lineH: [0.5, 3], strokeW: [0, 40], shadowBlur: [0, 120], shadowX: [-100, 100], shadowY: [-100, 100], glow: [0, 150] };
+  for (const [k, [lo, hi]] of Object.entries(num)) if (a[k] !== undefined) { if (!isFinite(+a[k]) || +a[k] < lo || +a[k] > hi) throw new Error(`${k} must be ${lo} to ${hi}`); o[k] = +a[k]; }
+  for (const k of ["italic", "caps"]) if (a[k] !== undefined) o[k] = !!a[k];
+  if (a.align !== undefined) { if (!["left", "center", "right"].includes(a.align)) throw unknownName("align", a.align, ["left", "center", "right"]); o.align = a.align; }
+  for (const k of ["strokeColor", "shadowColor"]) if (a[k] !== undefined) { if (!/^#[0-9a-f]{3,8}$/i.test(String(a[k]))) throw new Error(`${k} must look like "#000000"`); o[k] = String(a[k]); }
+  return o;
+}
+async function textReady(list) { await ensureTextFonts(list); }
+Object.assign(CMD, {
+  listFonts: () => Object.entries(TEXT_FONTS).map(([name, f]) => ({ name, style: f.kind, defaultWeight: f.w })),
+  textStyle: async a => { const list = pick(a).filter(c => c.type === "text"); if (!list.length) throw new Error("Select or pass a text layer"); const st = textArgs(a); commit(); for (const c of list) Object.assign(c.text, st); await textReady(list.map(c => c.text)); render(); return list.map(c => ({ id: c.id, text: { ...c.text } })); },
+  wordText: async a => {
+    const st = textArgs({ size: 120, color: "#ffffff", ...a, content: "x" }); delete st.content;
+    let words = Array.isArray(a.words) ? a.words.map(w => ({ text: String(w.text ?? w.word ?? ""), start: parseTime(w.start), end: parseTime(w.end) })) : null;
+    if (!words) {
+      const parts = String(a.text || "").trim().split(/\s+/).filter(Boolean); if (!parts.length) throw new Error('Give words: [{text,start,end}] or text: "a b c" with range: "10-14" (or start and perWord)');
+      let s0, e0; if (typeof a.range === "string") { const m = a.range.split(/\s*[-–]\s*/); if (m.length !== 2) throw new Error('range must look like "10-14"'); s0 = parseTime(m[0]); e0 = parseTime(m[1]); } else { s0 = a.start !== undefined ? parseTime(a.start) : T; e0 = a.end !== undefined ? parseTime(a.end) : s0 + parts.length * (+a.perWord || 0.4); }
+      const per = a.perWord ? +a.perWord : (e0 - s0) / parts.length; words = parts.map((w, i) => ({ text: w, start: s0 + i * per, end: a.hold ? e0 : s0 + (i + 1) * per }));
+    }
+    if (!words.length || words.length > 150) throw new Error("1 to 150 words at a time");
+    for (const w of words) { if (!w.text || !isFinite(w.start) || !isFinite(w.end) || !(w.end > w.start)) throw new Error(`each word needs text and an end after its start (problem near "${w.text}")`); }
+    commit(); const ids = [], pop = a.pop === undefined ? 135 : +a.pop, y = a.y === undefined ? 0 : +a.y, x = a.x === undefined ? 0 : +a.x, tilt = +a.tilt || 0;
+    words.forEach((w, i) => {
+      const c = newLayer({ type: "text", name: "Word: " + w.text.slice(0, 24), start: w.start, dur: +(w.end - w.start).toFixed(3), text: { content: w.text, size: 96, color: "#ffffff", ...st } });
+      prop(c, "x").v = x; prop(c, "y").v = y; if (tilt) prop(c, "rot").v = (i % 2 ? -1 : 1) * tilt;
+      if (pop > 100) { const k = prop(c, "scale").keys, d = Math.min(0.14, c.dur / 2); insertKey(k, 0, pop); insertKey(k, d, 100); for (const q of k) q.ease = "ease"; prop(c, "scale").v = 100; }
+      L().unshift(c); ids.push(c.id);
+    });
+    await textReady(L().filter(c => ids.includes(c.id)).map(c => c.text)); render(); return { created: ids.length, ids };
+  },
+  addMask: a => {
+    const [c] = pick(a); if (!c || c.type === "audio") throw new Error("Pass a picture layer");
+    const shapes = { rectangle: 0, rect: 0, ellipse: 1, circle: 1, pen: 2, polygon: 2 }, name = String(a.shape || "rectangle").toLowerCase(); if (!(name in shapes)) throw unknownName("mask shape", a.shape, ["rectangle", "ellipse", "pen"]);
+    let pts; if (shapes[name] === 2) { if (!Array.isArray(a.points) || a.points.length < 3 || a.points.some(q => !Array.isArray(q) || q.length < 2 || !isFinite(+q[0]) || !isFinite(+q[1]))) throw new Error("pen masks need points: [[x,y], …] with at least 3 points, in pixels from the layer centre"); pts = a.points.map(q => [+q[0], +q[1]]); }
+    const modes = { add: 0, subtract: 1, intersect: 2 }; if (a.mode !== undefined && !(a.mode in modes)) throw unknownName("mask mode", a.mode, Object.keys(modes));
+    commit(); const id = addEffect(c, "mask", false), inst = c.fx.find(i => i.id === id); c.fx.splice(c.fx.indexOf(inst), 1); c.fx.splice(c.fx.filter(i => i.type === "mask").length, 0, inst);
+    const [dw, dh] = baseSize(c), set = (k, v) => { prop(c, fxKey(inst, k)).v = v; };
+    set("shape", shapes[name]); set("w", +a.w || Math.round(dw * 0.6)); set("h", +a.h || Math.round(dh * 0.6));
+    if (a.x !== undefined) set("x", +a.x); if (a.y !== undefined) set("y", +a.y); if (a.feather !== undefined) set("feather", +a.feather); if (a.grow !== undefined) set("grow", +a.grow);
+    if (a.opacity !== undefined) set("op", +a.opacity); if (a.invert !== undefined) set("invert", a.invert ? 1 : 0); if (a.mode !== undefined) set("mode", modes[a.mode]);
+    if (pts) { inst.pts = pts; inst.draft = false; } render(); return { layer: c.id, mask: id };
+  },
+  listMasks: a => { const [c] = pick(a); return (c.fx || []).filter(i => i.type === "mask").map(i => { const g = k => valueAt(c, fxKey(i, k), localT(c)); return { id: i.id, shape: ["rectangle", "ellipse", "pen"][Math.round(g("shape"))], mode: ["add", "subtract", "intersect"][Math.round(g("mode"))], invert: !!g("invert"), feather: g("feather"), grow: g("grow"), opacity: g("op"), x: g("x"), y: g("y"), w: g("w"), h: g("h"), points: Math.round(g("shape")) === 2 ? (i.pts || []).length : undefined }; }); },
+  moveLayer: a => {
+    const [c] = pick(a); const i = L().indexOf(c); let j;
+    if (a.to !== undefined) { j = a.to === "top" ? 0 : a.to === "bottom" ? L().length - 1 : +a.to; if (!isFinite(j)) throw new Error('to must be "top", "bottom" or a position number (0 = top)'); } else if (a.by !== undefined && isFinite(+a.by)) j = i + (+a.by); else throw new Error('Pass to: "top" | "bottom" | position, or by: -1 (up) / 1 (down)');
+    j = clamp(Math.round(j), 0, L().length - 1); if (i !== j) { commit(); L().splice(i, 1); L().splice(j, 0, c); render(); } return { layer: c.id, position: j };
+  },
+  renameLayer: a => { const [c] = pick(a); if (!a.name) throw new Error("name is required"); commit(); c.name = String(a.name).slice(0, 80); render(); return c.name; },
+  paste: a => { atTime(a); smartPaste(); return L().map(c => c.id); },
+  previewQuality: a => { const map = { full: "1", half: "0.5", third: "0.3333", quarter: "0.25" }, k = String(a.resolution || a.res || "").toLowerCase(); if (!(k in map)) throw unknownName("preview quality", k, Object.keys(map)); $("#res").value = map[k]; $("#res").dispatchEvent(new Event("change")); return k; },
+  motionBlurAll: a => { commit(); const on = a.on !== false; for (const c of L()) if (c.type !== "audio") c.sw.mb = on; render(); return { on }; },
+  listMarkers: () => markers().map(m => +m.t.toFixed(3))
+});
+// </textcmds>
 const CMD_DOCS = {
+  listFonts: ["", "The fonts text can use, with their style (clean, block, handwritten, script, comic, serif, typewriter)."],
+  textStyle: ["{ layer?, content?, size?, color?, font?, weight?, italic?, caps?, align?: left|center|right, spacing?, lineH?, strokeColor?, strokeW?, shadowColor?, shadowBlur?, shadowX?, shadowY?, glow? }", "Style a text layer. Use \\n in content for line breaks. strokeW and shadow sizes are % of the text size."],
+  wordText: ["{ words?: [{text,start,end}], text?, range?: \"10-14\", start?, perWord?, hold?, y?, x?, pop?: 135, tilt?, …text style }", "One text layer per word, each landing at its time with a scale pop. Give the words with exact times, or a sentence plus a time range to split evenly."],
+  addMask: ["{ layer, shape: rectangle|ellipse|pen, points?: [[x,y],…], x?, y?, w?, h?, feather?, grow?, opacity?, invert?, mode?: add|subtract|intersect }", "Add a mask to a layer. Pen masks need at least 3 points in pixels from the layer centre."],
+  listMasks: ["{ layer }", "The masks on a layer with their settings."],
+  moveLayer: ["{ layer, to?: top|bottom|number, by? }", "Change the layer order (top of the list is drawn in front)."], renameLayer: ["{ layer, name }", ""], paste: ["{ time? }", "Paste what was last copied (layers, keyframes or effects) at the playhead."],
+  previewQuality: ["{ resolution: full|half|third|quarter }", "Preview resolution (does not change the export size)."], motionBlurAll: ["{ on? }", "Switch motion blur on (or off) for every layer."], listMarkers: ["", "Marker times."],
   timeStretch: ["{ layer, factor, hold?: start|current|end }", "After Effects Time Stretch: factor % of the current length reference (200 = twice as long, half speed; 50 = double speed; negative reverses)."],
   marker: ["{ time? }", "Add or remove a marker at the playhead."], detectBeats: ["{ layer?, strong? }", "Mark the beats of a clip's music."],
   adjustment: ["", "Add an adjustment layer; its effects change every layer below."], blend: ["{ layer, mode }", "Blend mode: normal, add, screen, multiply, overlay, soft-light, difference, linear-light, stencil-alpha …"],
