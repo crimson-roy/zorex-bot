@@ -2329,7 +2329,7 @@ function render() {
     const badge = c.remap ? "Remap" : c.speed !== 1 ? c.speed.toFixed(2).replace(/\.?0+$/, "") + "x" : "";
     const hasKeys = allProps(c).some(p => c.props[p[0]] && c.props[p[0]].keys.length);
     tl += `<div class="row${isSel ? " sel" : ""}"><div class="clip ${c.type}${isSel ? " sel" : ""}${multi.has(c.id) ? " multi" : ""}${s.eye ? "" : " hidden"}${s.lock ? " locked" : ""}" data-id="${c.id}" style="left:${pad + c.start * pps}px;width:${Math.max(8, c.dur * pps)}px">
-      ${m && m.thumb ? `<div class="thumb" style="background-image:url('${m.thumb}')"></div>` : ""}${waveHTML(c)}<span class="lbl">${esc(c.type === "text" ? "T  " + c.text.content : c.type === "comp" ? "▣ " + c.name : c.type === "adjust" ? "◐ " + c.name : c.name)}${c.blend ? " · " + (BLEND_NAMES[c.blend] || "") : ""}</span>${badge ? `<span class="badge">${badge}</span>` : ""}
+      ${m && m.thumb ? `<div class="thumb" style="background-image:url('${m.thumb}')"></div>` : ""}${waveHTML(c)}<span class="lbl">${esc(c.type === "text" ? "T  " + c.text.content : c.type === "comp" ? "▣ " + c.name : c.type === "adjust" ? "◐ " + c.name : c.type === "null" ? "◇ " + c.name : c.type === "camera" ? "◎ " + c.name : c.type === "solid" ? "■ " + c.name : c.type === "shape" ? "★ " + c.name : c.name)}${c.blend ? " · " + (BLEND_NAMES[c.blend] || "") : ""}</span>${badge ? `<span class="badge">${badge}</span>` : ""}
       <div class="h l" data-h="l"></div><div class="h r" data-h="r"></div></div></div>`;
     lp += `<div class="lrow${isSel || multi.has(c.id) ? " sel" : ""}" data-id="${c.id}"><button class="tw${c.open ? " open" : ""}${hasKeys ? "" : " nokeys"}" data-tw aria-label="Show properties"><svg class="i"><use href="#i-twirl"/></svg></button><span class="num">${i + 1}</span>
       <button class="sw eye${s.eye ? " on" : ""}" data-sw="eye" aria-label="Show or hide"><svg class="i"><use href="#i-${s.eye ? "eye" : "eyeoff"}"/></svg></button>
@@ -3845,6 +3845,7 @@ const canFrame = c => c && (c.type === "video" || c.type === "image" || c.type =
 function baseSize(c) {                                    // the clip's size on the canvas at 100% scale
   const W = +cv.dataset.w, H = +cv.dataset.h; if (c.type === "comp" || c.type === "adjust") return [W, H];
   if (c.type === "text") return textBox(c.text);
+  if (c.type === "solid") return [c.solid.w, c.solid.h]; if (c.type === "shape") return [c.shape.w, c.shape.h]; if (c.type === "null" || c.type === "camera") return [100, 100];
   const m = media[c.media] || (zcutMediaManifest || []).find(x => x.id === c.media) || {}, sw = m.w || m.width || W, sh = m.h || m.height || H, k = Math.min(W / sw, H / sh);
   return [sw * k, sh * k];
 }
@@ -4072,7 +4073,7 @@ function clipBox(c, host) {                                     // screen corner
   return { c, k, to, pts: [to(-dw / 2, -dh / 2), to(dw / 2, -dh / 2), to(dw / 2, dh / 2), to(-dw / 2, dh / 2)], anchor: to(ax, ay) };
 }
 const inQuad = (p, q) => { let inside = false; for (let i = 0, j = 3; i < 4; j = i++) if ((q[i][1] > p[1]) !== (q[j][1] > p[1]) && p[0] < (q[j][0] - q[i][0]) * (p[1] - q[i][1]) / (q[j][1] - q[i][1]) + q[i][0]) inside = !inside; return inside; };
-const framable = () => L().filter(c => c.type !== "audio" && c.type !== "adjust" && c.sw.eye && !c.sw.lock && T >= c.start && T < c.start + c.dur + 1e-3);
+const framable = () => L().filter(c => c.type !== "audio" && c.type !== "adjust" && c.type !== "null" && c.type !== "camera" && c.sw.eye && !c.sw.lock && T >= c.start && T < c.start + c.dur + 1e-3);
 function frameMode(on) {
   if (!on) { if (frm) { frm.el.remove(); frm = null; render(); } return; }
   if (frm) return;
@@ -5187,8 +5188,97 @@ function syncComp(compId, t, rate, live, audioAllowed = true) {
     }
   }
 }
+// <scene3d>
+// A small 3D scene: layers can have a parent (a null, a camera, another layer) and, when a camera layer exists, 3D layers are drawn through it with real perspective.
+let flatMode = false, renderT = 0, renderLayers = [];
+const M4 = {
+  id: () => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+  mul(a, b) { const o = new Array(16); for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) { let t = 0; for (let k = 0; k < 4; k++) t += a[r * 4 + k] * b[k * 4 + c]; o[r * 4 + c] = t; } return o; },
+  own(x, y, z, sx, sy, sz, rot, rx, ry) {                 // position · rotZ · rotY · rotX · scale
+    const d = Math.PI / 180, cz = Math.cos(rot * d), sz_ = Math.sin(rot * d), cy = Math.cos(ry * d), sy_ = Math.sin(ry * d), cx = Math.cos(rx * d), sx_ = Math.sin(rx * d);
+    const Rz = [cz, -sz_, 0, sz_, cz, 0, 0, 0, 1], Ry = [cy, 0, sy_, 0, 1, 0, -sy_, 0, cy], Rx = [1, 0, 0, 0, cx, -sx_, 0, sx_, cx];
+    const m3 = (a, b) => { const o = []; for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) o.push(a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c]); return o; };
+    const R = m3(m3(Rz, Ry), Rx);
+    return [R[0] * sx, R[1] * sy, R[2] * sz, x, R[3] * sx, R[4] * sy, R[5] * sz, y, R[6] * sx, R[7] * sy, R[8] * sz, z, 0, 0, 0, 1];
+  },
+  inv(m) {                                               // inverse of an affine matrix
+    const a = m[0], b = m[1], c = m[2], d = m[4], e = m[5], f = m[6], g = m[8], h = m[9], i = m[10];
+    const A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g, det = a * A + b * B + c * C || 1e-9;
+    const r = [A / det, -(b * i - c * h) / det, (b * f - c * e) / det, B / det, (a * i - c * g) / det, -(a * f - c * d) / det, C / det, -(a * h - b * g) / det, (a * e - b * d) / det];
+    const tx = m[3], ty = m[7], tz = m[11];
+    return [r[0], r[1], r[2], -(r[0] * tx + r[1] * ty + r[2] * tz), r[3], r[4], r[5], -(r[3] * tx + r[4] * ty + r[5] * tz), r[6], r[7], r[8], -(r[6] * tx + r[7] * ty + r[8] * tz), 0, 0, 0, 1];
+  },
+  pt: (m, x, y, z) => [m[0] * x + m[1] * y + m[2] * z + m[3], m[4] * x + m[5] * y + m[6] * z + m[7], m[8] * x + m[9] * y + m[10] * z + m[11]]
+};
+function ownXf(c, tt) {                                  // a layer's own transform at comp time tt, shake included
+  const local = clamp(fxLocal(c, tt - c.start), 0, c.dur), v = k => valueAt(c, k, local), td = !!c.sw.td;
+  let x = v("x"), y = v("y"), s = v("scale") / 100, rot = v("rot");
+  for (const inst of activeFx(c)) if (inst.type === "shake") { const fv = fxVals(c, inst, local), t = local * fv.speed, sd = inst.id.charCodeAt(0) + inst.id.charCodeAt(1); x += fv.amount * noise1(t, sd); y += fv.amount * noise1(t, sd + 11); rot += fv.rot * noise1(t, sd + 23); s *= 1 + fv.zoom / 100 * (noise1(t, sd + 37) * 0.5 + 0.5); }
+  return { x, y, z: td ? v("z") : 0, s, rot, rx: td ? v("rx") : 0, ry: td ? v("ry") : 0, ax: v("ax"), ay: v("ay") };
+}
+const parentOf = c => c.parent ? renderLayers.find(l => l.id === c.parent && l !== c) : null;
+function worldM(c, tt, depth = 0) {
+  const o = ownXf(c, tt), m = M4.own(o.x, o.y, o.z, o.s, o.s, o.s, o.rot, o.rx, o.ry), par = depth < 12 ? parentOf(c) : null;
+  return par ? M4.mul(worldM(par, tt, depth + 1), m) : m;
+}
+const cameraAt = tt => renderLayers.find(l => l.type === "camera" && l.sw.eye && tt >= l.start && tt < l.start + l.dur) || null;
+function viewOf(tt) {                                    // camera layer -> view matrix and focal length; with no camera, a fixed one that matches the older 3D look
+  const cam = cameraAt(tt), zoom = cam && cam.cam && cam.cam.zoom || 1600;
+  const world = cam ? M4.mul(worldM(cam, tt), M4.own(0, 0, -zoom, 1, 1, 1, 0, 0, 0)) : M4.own(0, 0, -zoom, 1, 1, 1, 0, 0, 0);
+  return { view: M4.inv(world), zoom };
+}
+const matrixPath = (c, tt) => (c.type !== "camera" && c.type !== "null") && (!!parentOf(c) || (!!c.sw.td && !!cameraAt(tt)));
+function drawTri(g, img, s0, s1, s2, d0, d1, d2) {
+  const [x0, y0] = s0, [x1, y1] = s1, [x2, y2] = s2, det = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0); if (Math.abs(det) < 1e-6) return;
+  const [u0, v0] = d0, [u1, v1] = d1, [u2, v2] = d2;
+  const a = ((u1 - u0) * (y2 - y0) - (u2 - u0) * (y1 - y0)) / det, b = ((v1 - v0) * (y2 - y0) - (v2 - v0) * (y1 - y0)) / det;
+  const c = ((u2 - u0) * (x1 - x0) - (u1 - u0) * (x2 - x0)) / det, d = ((v2 - v0) * (x1 - x0) - (v1 - v0) * (x2 - x0)) / det, e = u0 - a * x0 - c * y0, f = v0 - b * x0 - d * y0;
+  const cx = (u0 + u1 + u2) / 3, cy = (v0 + v1 + v2) / 3, grow = ([u, v]) => { const dx = u - cx, dy = v - cy, l = Math.hypot(dx, dy) || 1; return [u + dx / l * 0.75, v + dy / l * 0.75]; };
+  const q0 = grow(d0), q1 = grow(d1), q2 = grow(d2);
+  g.save(); g.beginPath(); g.moveTo(q0[0], q0[1]); g.lineTo(q1[0], q1[1]); g.lineTo(q2[0], q2[1]); g.closePath(); g.clip(); g.setTransform(a, b, c, d, e, f); g.drawImage(img, 0, 0); g.restore();
+}
+function drawProjected(g2, c, local, W, H, depth, o) {   // o: this layer's own transform after effects
+  const f = cv.width / W, tt = renderT, td = !!c.sw.td;
+  const big = c.type === "solid" ? Math.max(c.solid.w / W, c.solid.h / H) : c.type === "shape" ? Math.max(c.shape.w / W, c.shape.h / H) * (c.shape.kind === "flare" ? 2 : 1) : 1, K = clamp(Math.ceil(big), 1, 3);
+  const fl = pool("flat" + depth), fw = Math.round(cv.width * K), fh = Math.round(cv.height * K); fl.width = fw; fl.height = fh;
+  const fx = fl.getContext("2d"); fx.clearRect(0, 0, fw, fh); fx.save(); fx.setTransform(f, 0, 0, f, (K - 1) / 2 * cv.width, (K - 1) / 2 * cv.height);
+  flatMode = true; try { drawLayer(fx, c, local, W, H, depth); } finally { flatMode = false; } fx.restore();
+  const par = parentOf(c), own = M4.own(o.x, o.y, o.z, o.s * o.sx, o.s * o.sy, o.s, o.rot, o.rx, o.ry), M = par ? M4.mul(worldM(par, tt, 1), own) : own;
+  const vw = td ? viewOf(tt) : null, N = 8, pts = [];
+  for (let j = 0; j <= N; j++) for (let i = 0; i <= N; i++) {
+    const p = M4.pt(M, (i / N - 0.5) * K * W - o.ax, (j / N - 0.5) * K * H - o.ay, 0);
+    if (vw) { const q = M4.pt(vw.view, p[0], p[1], p[2]); if (q[2] < 30) { pts.push(null); continue; } const k = vw.zoom / q[2]; pts.push([(W / 2 + q[0] * k) * f, (H / 2 + q[1] * k) * f]); }
+    else pts.push([(W / 2 + p[0]) * f, (H / 2 + p[1]) * f]);
+  }
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+    const a = j * (N + 1) + i, b = a + 1, c2 = a + N + 1, d = c2 + 1, S = k => [(k % (N + 1)) / N * fw, Math.floor(k / (N + 1)) / N * fh];
+    if (pts[a] && pts[b] && pts[c2]) drawTri(g2, fl, S(a), S(b), S(c2), pts[a], pts[b], pts[c2]);
+    if (pts[b] && pts[d] && pts[c2]) drawTri(g2, fl, S(b), S(d), S(c2), pts[b], pts[d], pts[c2]);
+  }
+}
+function drawShape(g, sh) {
+  const w = sh.w, h = sh.h;
+  if (sh.kind === "flare") {                             // an optical-flare look: hot core, glow, streak, halo ring and ghost discs along an axis
+    const r = Math.max(w, h) / 2, col = sh.color || "#ffd9a0", k = sh.intensity ?? 1, glow = (x, y, rad, a) => { const gr = g.createRadialGradient(x, y, 0, x, y, rad); gr.addColorStop(0, `rgba(255,255,255,${a})`); gr.addColorStop(0.25, col); gr.addColorStop(1, "rgba(0,0,0,0)"); g.globalAlpha = Math.min(1, a * k); g.fillStyle = gr; g.beginPath(); g.arc(x, y, rad, 0, 7); g.fill(); };
+    g.save(); g.globalCompositeOperation = "lighter";
+    glow(0, 0, r, 1); glow(0, 0, r * 0.25, 1);
+    if (sh.streak > 0) { const sg = g.createLinearGradient(-r * 3, 0, r * 3, 0); sg.addColorStop(0, "rgba(0,0,0,0)"); sg.addColorStop(0.5, col); sg.addColorStop(1, "rgba(0,0,0,0)"); g.globalAlpha = Math.min(1, 0.7 * sh.streak * k); g.fillStyle = sg; g.fillRect(-r * 3, -r * 0.03, r * 6, r * 0.06); }
+    g.globalAlpha = Math.min(1, 0.5 * k); g.lineWidth = r * 0.04; g.strokeStyle = col; g.beginPath(); g.arc(0, 0, r * 0.7, 0, 7); g.stroke();
+    const ang = (sh.angle || 0) * Math.PI / 180, n = Math.round(sh.ghosts ?? 3), at = [-0.6, 0.55, -1.2, 0.95, -1.7];
+    for (let i = 0; i < n && i < at.length; i++) { const d = at[i] * r * 2, gx = Math.cos(ang) * d, gy = Math.sin(ang) * d, rad = r * (0.12 + 0.08 * ((i * 7) % 3)); const gr = g.createRadialGradient(gx, gy, 0, gx, gy, rad); gr.addColorStop(0, "rgba(255,255,255,0.0)"); gr.addColorStop(0.7, col); gr.addColorStop(1, "rgba(0,0,0,0)"); g.globalAlpha = Math.min(1, 0.35 * k); g.fillStyle = gr; g.beginPath(); g.arc(gx, gy, rad, 0, 7); g.fill(); }
+    g.restore(); return;
+  }
+  g.beginPath();
+  if (sh.kind === "ellipse") g.ellipse(0, 0, w / 2, h / 2, 0, 0, Math.PI * 2);
+  else if (sh.kind === "polygon" || sh.kind === "star") { const n = Math.max(3, Math.round(sh.sides || 5)), star = sh.kind === "star", ir = sh.inner ?? 0.5, cnt = star ? n * 2 : n; for (let i = 0; i < cnt; i++) { const a = -Math.PI / 2 + i / cnt * Math.PI * 2, r = star && i % 2 ? ir : 1, px = Math.cos(a) * w / 2 * r, py = Math.sin(a) * h / 2 * r; i ? g.lineTo(px, py) : g.moveTo(px, py); } g.closePath(); }
+  else if (sh.round > 0 && g.roundRect) g.roundRect(-w / 2, -h / 2, w, h, Math.min(sh.round, w / 2, h / 2)); else g.rect(-w / 2, -h / 2, w, h);
+  if (sh.fill && sh.fill !== "none") { g.fillStyle = sh.fill; g.fill(); }
+  if (sh.strokeW > 0) { g.lineWidth = sh.strokeW; g.strokeStyle = sh.stroke || "#ffffff"; g.lineJoin = "round"; g.stroke(); }
+}
+// </scene3d>
 const pools = {}, pool = key => pools[key] ||= document.createElement("canvas");
 function drawLayer(g2, c, local, W, H, depth = 0) {
+  const flat = flatMode; flatMode = false;               // flat: draw the layer's picture upright and unmoved, to be placed in 3D afterwards
   const v = k => valueAt(c, k, local);
   let x = v("x"), y = v("y"), s = v("scale") / 100, sx = 1, sy = 1, rotFx = 0, cssFx = "", alphaFx = 1, velFx = null, sqFx = null;
   const cvScale = cv.width / (+cv.dataset.w || 1);
@@ -5203,15 +5293,17 @@ function drawLayer(g2, c, local, W, H, depth = 0) {
     if (inst.type === "velstretch") { const dt = 1 / 60, vx = (valueAt(c, "x", local + dt) - valueAt(c, "x", local - dt)) / (2 * dt), vy = (valueAt(c, "y", local + dt) - valueAt(c, "y", local - dt)) / (2 * dt), sp = Math.hypot(vx, vy); if (sp > 1) velFx = { a: Math.atan2(vy, vx), st: Math.min(fv.max, 1 + fv.amount / 100 * sp / 1500) }; }
     if (d.css) cssFx += " " + d.css(fv, cvScale);
   }
-  if (c.sw.td) {                                       // 3D layer: perspective from Z, foreshortening from X/Y rotation (preview approximation)
+  if (flat) { x = 0; y = 0; s = 1; sx = 1; sy = 1; rotFx = 0; velFx = null; }
+  else if (matrixPath(c, renderT)) { drawProjected(g2, c, local, W, H, depth, { x, y, z: c.sw.td ? v("z") : 0, s, sx, sy, rot: v("rot") + rotFx, rx: c.sw.td ? v("rx") : 0, ry: c.sw.td ? v("ry") : 0, ax: v("ax"), ay: v("ay") }); return; }
+  if (c.sw.td && !flat) {                              // 3D layer: perspective from Z, foreshortening from X/Y rotation (preview approximation)
     const p = 1600 / Math.max(200, 1600 + v("z")); x *= p; y *= p; s *= p;
     sx = Math.cos(v("ry") * Math.PI / 180); sy = Math.cos(v("rx") * Math.PI / 180);
   }
   g2.translate(W / 2 + x, H / 2 + y);
   if (velFx) { g2.rotate(velFx.a); g2.scale(velFx.st, 1 / Math.sqrt(velFx.st)); g2.rotate(-velFx.a); }
-  g2.rotate((v("rot") + rotFx) * Math.PI / 180);
+  g2.rotate(flat ? 0 : (v("rot") + rotFx) * Math.PI / 180);
   g2.scale(s * sx, s * sy);
-  const layerAx = v("ax"), layerAy = v("ay");
+  const layerAx = flat ? 0 : v("ax"), layerAy = flat ? 0 : v("ay");
   g2.translate(-layerAx, -layerAy);                   // anchor point: the pivot for scale and rotation
   const kept = c.type === "comp" && project.comps[c.comp] && project.comps[c.comp].box, edges = kept && edgeRect(kept, W, H);
   g2.canvas._box = edges ? { m: g2.getTransform(), r: edges } : null;
@@ -5239,6 +5331,9 @@ function drawLayer(g2, c, local, W, H, depth = 0) {
   if (c.type === "text") {
     drawTextClip(g2, c.text); return;
   }
+  if (c.type === "null" || c.type === "camera") return;
+  if (c.type === "solid") { g2.fillStyle = c.solid.color; g2.fillRect(-c.solid.w / 2, -c.solid.h / 2, c.solid.w, c.solid.h); return; }
+  if (c.type === "shape") { drawShape(g2, c.shape); return; }
   if (c.type === "comp") {                              // a compiled comp: render its layers into its own canvas, then place it like footage
     if (depth > 6) return;
     const cc = pool("comp" + (depth + 1)); cc.width = cv.width; cc.height = cv.height;
@@ -5292,11 +5387,11 @@ function draw() {
 let frameMs = 0, frameCount = 0;
 function renderComp(g2, compId, t, W, H, f, depth) {
   const comp = project.comps[compId]; if (!comp) return;
-  const layers = comp.layers, solo = layers.some(c => c.sw.solo);
+  const layers = comp.layers, solo = layers.some(c => c.sw.solo), prevT = renderT, prevLayers = renderLayers; renderT = t; renderLayers = layers;
   const own = comp.box && edgeRect(comp.box, W, H);   // a compiled clip's edges: nothing inside spills past them
   if (own) { g2.save(); g2.setTransform(f, 0, 0, f, 0, 0); g2.beginPath(); g2.rect(W / 2 + own.x, H / 2 + own.y, own.w, own.h); g2.clip(); }
   for (const c of [...layers].reverse()) {             // bottom layer first, top layer drawn last
-    if (c.type === "audio" || !c.sw.eye || (solo && !c.sw.solo) || !(t >= c.start && t < c.start + c.dur)) continue;
+    if (c.type === "audio" || c.type === "null" || c.type === "camera" || !c.sw.eye || (solo && !c.sw.solo) || !(t >= c.start && t < c.start + c.dur)) continue;
     const local = fxLocal(c, t - c.start), post = hasPost(c), adj = c.type === "adjust", mixed = adj || !!(c.blend && c.blend !== "normal");
     if (adj) { const snap = pool("adj" + depth), sx2 = snap.getContext("2d"); snap.width = g2.canvas.width; snap.height = g2.canvas.height; sx2.drawImage(g2.canvas, 0, 0); adjustSrc = snap; }
     const moving = c.sw.mb && !comp.mbOff && ["ax", "ay", "x", "y", "scale", "rot", "z", "rx", "ry"].some(k => c.props[k] && c.props[k].keys.length > 1);
@@ -5321,6 +5416,7 @@ function renderComp(g2, compId, t, W, H, f, depth) {
     composite(g2, off, c, local, depth);
   }
   if (own) g2.restore();
+  renderT = prevT; renderLayers = prevLayers;
 }
 // Paused, the picture only changes after an edit, a touch or a finished seek. Redrawing a heavy comp 60 times a second
 // anyway keeps an ordinary graphics chip flat out, so rest between redraws, and almost stop when nothing is happening.
@@ -5708,7 +5804,64 @@ Object.assign(CMD, {
   listMarkers: () => markers().map(m => +m.t.toFixed(3))
 });
 // </textcmds>
+// <scenecmds>
+const SW3 = () => ({ eye: true, audio: true, solo: false, lock: false, mb: false, td: true });
+function sceneLayer(a, o) {
+  const dur = a.duration !== undefined ? +a.duration : Math.max(1, duration() || 5), start = a.start !== undefined ? parseTime(a.start) : 0;
+  if (!isFinite(dur) || dur <= 0) throw new Error("duration must be above 0");
+  const c = newLayer({ start, dur: +dur.toFixed(3), sw: { ...SW3(), td: a.threeD !== false }, ...o });
+  for (const k of ["x", "y", "z", "rot", "rx", "ry", "opacity"]) if (a[k] !== undefined) { if (!isFinite(+a[k])) throw new Error(k + " must be a number"); prop(c, k).v = +a[k]; }
+  if (a.scale !== undefined) prop(c, "scale").v = +a.scale;
+  return c;
+}
+const putLayer = c => { commit(); L().unshift(c); selected = c.id; render(); return c.id; };
+const colorOk = (v, k) => { if (!/^#[0-9a-f]{3,8}$/i.test(String(v))) throw new Error(`${k} must look like "#ff5a3c"`); return String(v); };
+const CURVE_BELL = [0.1, 0.65, 0.2, 1], CURVE_WHIP = [0.16, 1, 0.3, 1];
+Object.assign(CMD, {
+  addNull: a => putLayer(sceneLayer(a, { type: "null", name: a.name || "Null " + (L().filter(x => x.type === "null").length + 1) })),
+  addSolid: a => { const w = +a.width || +cv.dataset.w, h = +a.height || +cv.dataset.h; if (!(w > 0 && h > 0 && w <= 12000 && h <= 12000)) throw new Error("width and height must be 1 to 12000"); return putLayer(sceneLayer({ threeD: false, ...a }, { type: "solid", name: a.name || "Solid", solid: { color: colorOk(a.color || "#222222", "color"), w, h } })); },
+  addShape: a => {
+    const kinds = ["rectangle", "ellipse", "polygon", "star"], kind = String(a.shape || "rectangle").toLowerCase(); if (!kinds.includes(kind)) throw unknownName("shape", a.shape, kinds);
+    const w = +a.width || 400, h = +a.height || +a.width || 400; if (!(w > 0 && h > 0 && w <= 12000 && h <= 12000)) throw new Error("width and height must be 1 to 12000");
+    const sh = { kind: kind === "rectangle" ? "rect" : kind, w, h, fill: a.fill === undefined ? "#ffffff" : a.fill === "none" ? "none" : colorOk(a.fill, "fill"), stroke: a.stroke ? colorOk(a.stroke, "stroke") : undefined, strokeW: +a.strokeWidth || 0, sides: +a.sides || 5, inner: a.innerRadius === undefined ? 0.5 : clamp(+a.innerRadius, 0.05, 1), round: +a.roundness || 0 };
+    return putLayer(sceneLayer({ threeD: false, ...a }, { type: "shape", name: a.name || "Shape", shape: sh }));
+  },
+  addFlare: a => { const size = +a.size || 600; const c = sceneLayer({ threeD: false, ...a }, { type: "shape", name: a.name || "Flare", blend: "add", shape: { kind: "flare", w: size, h: size, color: a.color ? colorOk(a.color, "color") : "#ffd9a0", streak: a.streak === undefined ? 0.6 : +a.streak, ghosts: a.ghosts === undefined ? 3 : +a.ghosts, intensity: a.intensity === undefined ? 1 : +a.intensity, angle: +a.angle || 0 } }); return putLayer(c); },
+  addCamera: a => { const zoom = a.zoom === undefined ? 1600 : +a.zoom; if (!(zoom >= 100 && zoom <= 20000)) throw new Error("zoom (focal length) must be 100 to 20000; smaller is wider, 1600 is the default"); return putLayer(sceneLayer({ ...a, threeD: true }, { type: "camera", name: a.name || "Camera " + (L().filter(x => x.type === "camera").length + 1), cam: { zoom } })); },
+  setCamera: a => { const [c] = pick(a); if (c.type !== "camera") throw new Error("That layer is not a camera"); const zoom = +a.zoom; if (!(zoom >= 100 && zoom <= 20000)) throw new Error("zoom must be 100 to 20000"); commit(); c.cam = { ...(c.cam || {}), zoom }; render(); return c.cam; },
+  setParent: a => {
+    const [c] = pick(a); let par = null;
+    if (a.parent !== null && a.parent !== undefined && a.parent !== "none") { par = findClip(a.parent); if (!par) throw new Error("No such parent layer in the open comp"); if (par === c) throw new Error("A layer cannot be its own parent"); for (let q = par, n = 0; q && n < 20; q = q.parent ? findClip(q.parent) : null, n++) if (q === c) throw new Error("That would make a loop: the parent is already a child of this layer"); }
+    commit(); if (par) c.parent = par.id; else delete c.parent; render(); return { layer: c.id, parent: par ? par.id : null };
+  },
+  cameraRig: a => {
+    const beats = (a.beats || (a.markers ? markers().map(m => m.t) : [])).map(parseTime); if (!beats.length || beats.length > 40 || beats.some(b => !isFinite(b) || b < 0)) throw new Error("Give beats: [seconds, …] (1 to 40) or markers: true");
+    const moves = Array.isArray(a.moves) && a.moves.length ? a.moves : [{ z: 900 }], dur = a.duration === undefined ? 0.7 : +a.duration, lead = a.lead === undefined ? 0.12 : +a.lead;
+    if (!(dur > 0.05 && dur < 10)) throw new Error("duration (the length of each move) must be 0.05 to 10 seconds");
+    const cv2 = typeof a.curve === "string" ? { bell: CURVE_BELL, whip: CURVE_WHIP }[a.curve] : Array.isArray(a.curve) && a.curve.length === 4 ? a.curve.map(Number) : CURVE_BELL; if (!cv2 || cv2.some(n => !isFinite(n))) throw unknownName("curve", a.curve, ["bell", "whip"], "curve is bell, whip or four numbers [x1,y1,x2,y2]");
+    const keys = ["x", "y", "z", "rot", "rx", "ry"]; for (const m of moves) for (const k of Object.keys(m)) if (!keys.includes(k)) throw unknownName("move property", k, keys);
+    commit(); const total = Math.max(duration() || 0, ...beats.map(b => b + dur + 1)), mk = (name) => { const c = sceneLayer({ duration: total }, { type: "null", name }); L().unshift(c); return c; };
+    let cam = a.camera ? findClip(a.camera) : L().find(l => l.type === "camera"); if (!cam) { cam = sceneLayer({ duration: total, threeD: true }, { type: "camera", name: "Camera 1", cam: { zoom: 1600 } }); L().unshift(cam); }
+    const nulls = beats.map((b, i) => {
+      const n = mk("Move " + (i + 1)), mv = moves[i % moves.length], ts = Math.max(0, b - lead), te = ts + dur;
+      for (const [k, val] of Object.entries(mv)) { if (!isFinite(+val)) throw new Error(k + " must be a number"); const p = prop(n, k); p.v = 0; p.keys = []; insertKey(p.keys, +ts.toFixed(3), 0); insertKey(p.keys, +te.toFixed(3), +val); p.keys[0].curve = cv2.slice(); p.keys[0].ease = "ease"; p.keys[1].ease = "ease"; }
+      return n;
+    });
+    cam.parent = nulls[0].id; nulls.forEach((n, i) => { if (i + 1 < nulls.length) n.parent = nulls[i + 1].id; });
+    if (a.shake) { const top = nulls[nulls.length - 1]; const sh = a.shake === true ? {} : a.shake; const id = addEffect(top, "shake", false); const inst = top.fx.find(i => i.id === id); if (sh.amount !== undefined) prop(top, fxKey(inst, "amount")).v = +sh.amount; if (sh.speed !== undefined) prop(top, fxKey(inst, "speed")).v = +sh.speed; }
+    selected = cam.id; render(); return { camera: cam.id, nulls: nulls.map(n => n.id), note: "Camera is a child of the first null; each null is a child of the next, so every move adds up." };
+  }
+});
+// </scenecmds>
 const CMD_DOCS = {
+  addNull: ["{ name?, x?, y?, z?, rot?, start?, duration?, threeD? }", "A null object: an invisible layer used only to move other layers (set a layer's parent to it)."],
+  addSolid: ["{ color?, width?, height?, name?, x?, y?, z?, threeD?, start?, duration? }", "A flat colour layer. Make it 3D and huge to use as a floor or wall."],
+  addShape: ["{ shape: rectangle|ellipse|polygon|star, width?, height?, fill?, stroke?, strokeWidth?, sides?, innerRadius?, roundness?, x?, y? … }", "A vector shape layer."],
+  addFlare: ["{ x?, y?, size?, color?, streak?, ghosts?, intensity?, angle? … }", "A lens-flare layer (glow, streak, ring and ghosts, blended Add). Move or keyframe it over a light source."],
+  addCamera: ["{ zoom?, x?, y?, z?, rot?, rx?, ry?, … }", "A 3D camera. Once one exists, 3D layers are drawn through it with perspective (zoom is the focal length; 1600 default, smaller is wider). Move or keyframe it, or parent it to nulls."],
+  setCamera: ["{ layer, zoom }", "Change a camera's focal length."],
+  setParent: ["{ layer, parent: layerId|null }", "Make a layer follow another (a null, camera or any layer). Its own position is then relative to the parent. null removes the parent."],
+  cameraRig: ["{ beats: [seconds…] | markers: true, moves?: [{z,x,y,rot,rx,ry}…], duration?: 0.7, lead?: 0.12, curve?: bell|whip|[x1,y1,x2,y2], shake?: true|{amount,speed}, camera? }", "The smooth-camera method in one call: one 3D null per beat, chained camera → null 1 → null 2 …, each null makes one move that starts a little before its beat so the motion overlaps. z pushes in (positive) or out; shake goes on the top null."],
   listFonts: ["", "The fonts text can use, with their style (clean, block, handwritten, script, comic, serif, typewriter)."],
   textStyle: ["{ layer?, content?, size?, color?, font?, weight?, italic?, caps?, align?: left|center|right, spacing?, lineH?, strokeColor?, strokeW?, shadowColor?, shadowBlur?, shadowX?, shadowY?, glow? }", "Style a text layer. Use \\n in content for line breaks. strokeW and shadow sizes are % of the text size."],
   wordText: ["{ words?: [{text,start,end}], text?, range?: \"10-14\", start?, perWord?, hold?, y?, x?, pop?: 135, tilt?, …text style }", "One text layer per word, each landing at its time with a scale pop. Give the words with exact times, or a sentence plus a time range to split evenly."],
