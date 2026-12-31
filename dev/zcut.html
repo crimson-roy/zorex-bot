@@ -2831,6 +2831,7 @@ function actions() {
     if (!silent(c)) list.push(["m:audio", "vol", "Volume"]);
     if (isMedia(c)) list.push(SEP);
     if (c.type === "text") list.push(["text", "edit", "Edit text"]);
+    if (c.type === "shape") list.push(["shape", "edit", c.shape.kind === "flare" ? "Flare settings" : "Shape settings"]);
     if (c.type !== "audio") list.push(["m:transform", "transform", "Transform"], ["m:effects", "fx", "Effects"], ["mb", "mb", "Motion blur", s.mb ? "on" : ""], ...(c.type === "adjust" && !s.td ? [] : [["td", "3d", "3D layer", s.td ? "on" : ""]]), SEP);
     list.push(["graph", "ramp", "Graph Editor", graphOn ? "on" : ""], ["reveal", "reveal", ["Reveal", "Reveal: keys", "Reveal: all"][c.open || 0], c.open ? "on" : ""], ["eye", s.eye ? "eye" : "eyeoff", s.eye ? "Hide" : "Show"], ["solo", "solo", "Solo", s.solo ? "on" : ""], ["lock", "lock", "Lock", s.lock ? "on" : ""], ["up", "up", "Layer up"], ["down", "down", "Layer down"]);
     return { label: c.name, list };
@@ -2956,6 +2957,7 @@ function run(act) {
   if (act === "markers") return openMarkerChooser();
   if (act === "adjust") return addAdjustment();
   if (act === "mask") return openMaskChooser();
+  if (act === "shape") return c && c.type === "shape" ? openSheet("shape") : null;
   if (act === "blend") return openBlendChooser();
   if (act === "frame") return frameMode(!frm);
   if (act === "fitclip" || act === "fillclip") return frameClips(act.slice(0, -4), false);
@@ -4916,6 +4918,7 @@ function openSheet(kind) {
   if (kind === "volume") body = head("Volume") + propRows(c, PROPS.audio);
   if (kind === "remap" && c.remap) body = head("Time remap") + propRows(c, PROPS.remap) + `<div class="chips"><button class="chip" data-rp="normal">Normal</button><button class="chip" data-rp="ramp">Speed ramp</button><button class="chip" data-rp="reverse">Reverse</button><button class="chip" data-rp="hold">Hold from here</button></div><p class="note">Each keyframe says which moment of the source shows at that point of the layer. Keys closer together = faster, further apart = slower, a later key with an earlier time = reverse. Set keys to Ease for smooth ramps.</p><div class="chips"><button class="chip" data-rp="off">Turn off time remap</button></div>`;
   if (kind === "speed") body = c.remap ? head("Speed") + `<p class="note">This layer uses Time Remap. Change speed with its keyframes, or turn Time Remap off first.</p>` : head("Speed") + `<div class="field"><label for="spd">Speed <b id="spdv">${c.speed.toFixed(2)}x</b> · length <b id="spdl">${c.dur.toFixed(1)}s</b></label><input id="spd" type="range" min="-2.3" max="2.3" step="0.01" value="${Math.log(c.speed)}" style="accent-color:var(--blade)"></div><div class="chips">${[0.25, 0.5, 1, 1.5, 2, 4].map(s => `<button class="chip${Math.abs(c.speed - s) < 0.01 ? " on" : ""}" data-sp="${s}">${s}x</button>`).join("")}</div><p class="note">Time stretch: the layer gets longer or shorter and its keyframes stretch with it.</p>`;
+  if (kind === "shape" && c.type === "shape") body = head(c.shape.kind === "flare" ? "Flare" : "Shape") + `${c.shape.kind === "flare" ? `<div class="field"><label>Colour</label><input type="color" data-sk="color" value="${c.shape.color || "#ffd9a0"}"></div><div class="field"><label>Size</label><input type="range" data-sk="w" min="50" max="3000" step="10" value="${c.shape.w ?? 600}" style="accent-color:var(--blade)"></div><div class="field"><label>Brightness</label><input type="range" data-sk="intensity" min="0" max="3" step="0.05" value="${c.shape.intensity ?? 1}" style="accent-color:var(--blade)"></div><div class="field"><label>Streak</label><input type="range" data-sk="streak" min="0" max="1.5" step="0.05" value="${c.shape.streak ?? 0.6}" style="accent-color:var(--blade)"></div><div class="field"><label>Ghosts</label><input type="range" data-sk="ghosts" min="0" max="5" step="1" value="${c.shape.ghosts ?? 3}" style="accent-color:var(--blade)"></div><div class="field"><label>Ghost angle</label><input type="range" data-sk="angle" min="-180" max="180" step="1" value="${c.shape.angle ?? 0}" style="accent-color:var(--blade)"></div><div class="note" style="font-size:11px;opacity:.7;padding:4px 2px">Move, scale and fade the layer to animate the flare: Scale is its size over time, Opacity its brightness.</div>`: `<div class="field"><label>Fill</label><input type="color" data-sk="fill" value="${c.shape.fill && c.shape.fill !== "none" ? c.shape.fill : "#ffffff"}"></div><div class="field"><label>Outline</label><input type="color" data-sk="stroke" value="${c.shape.stroke || "#ffffff"}"></div><div class="field"><label>Outline width</label><input type="range" data-sk="strokeW" min="0" max="60" step="1" value="${c.shape.strokeW ?? 0}" style="accent-color:var(--blade)"></div><div class="field"><label>Width</label><input type="range" data-sk="w" min="10" max="3000" step="10" value="${c.shape.w ?? 400}" style="accent-color:var(--blade)"></div><div class="field"><label>Height</label><input type="range" data-sk="h" min="10" max="3000" step="10" value="${c.shape.h ?? 400}" style="accent-color:var(--blade)"></div>`}`;
   if (kind === "text" && c.type === "text") body = head("Text") + `<div class="field"><label for="txt">Text</label><textarea id="txt" rows="2" style="width:100%;resize:vertical">${esc(c.text.content)}</textarea></div><div class="field"><label for="tsz">Size</label><input id="tsz" type="range" min="24" max="300" value="${c.text.size}" style="accent-color:var(--blade)"></div><div class="chips">${["#ffffff", "#ffd34d", "#ff5a3c", "#3fd0ff", "#111111"].map(col => `<button class="chip${c.text.color === col ? " on" : ""}" data-col="${col}" style="background:${col};width:34px;padding:0" aria-label="Colour ${col}"></button>`).join("")}</div>${`<div class="field"><label>Font</label><select data-tk="font">${Object.keys(TEXT_FONTS).map(f => `<option value="${f}"${(c.text.font || "Manrope") === f ? " selected" : ""}>${f} (${TEXT_FONTS[f].kind})</option>`).join("")}</select></div><div class="chips"><button class="chip${c.text.caps ? " on" : ""}" data-tt="caps">CAPS</button><button class="chip${c.text.italic ? " on" : ""}" data-tt="italic">Italic</button>${["left", "center", "right"].map(a => `<button class="chip${(c.text.align || "center") === a ? " on" : ""}" data-ta="${a}">${a}</button>`).join("")}</div><div class="field"><label>Letter spacing</label><input type="range" data-tk="spacing" min="-10" max="60" step="1" value="${c.text.spacing ?? 0}" style="accent-color:var(--blade)"></div><div class="field"><label>Line height</label><input type="range" data-tk="lineH" min="0.7" max="2" step="0.05" value="${c.text.lineH ?? 1.15}" style="accent-color:var(--blade)"></div><div class="field"><label>Outline</label><input type="range" data-tk="strokeW" min="0" max="30" step="0.5" value="${c.text.strokeW ?? 8.3}" style="accent-color:var(--blade)"></div><div class="field"><label>Shadow blur</label><input type="range" data-tk="shadowBlur" min="0" max="80" step="1" value="${c.text.shadowBlur ?? 0}" style="accent-color:var(--blade)"></div><div class="field"><label>Shadow X</label><input type="range" data-tk="shadowX" min="-60" max="60" step="1" value="${c.text.shadowX ?? 0}" style="accent-color:var(--blade)"></div><div class="field"><label>Shadow Y</label><input type="range" data-tk="shadowY" min="-60" max="60" step="1" value="${c.text.shadowY ?? 0}" style="accent-color:var(--blade)"></div><div class="field"><label>Glow</label><input type="range" data-tk="glow" min="0" max="100" step="1" value="${c.text.glow ?? 0}" style="accent-color:var(--blade)"></div><div class="field"><label>Shadow colour</label><input type="color" data-tk="shadowColor" value="${c.text.shadowColor || "#000000"}"></div><div class="field"><label>Outline colour</label><input type="color" data-tk="strokeColor" value="${(c.text.strokeColor || "#000000").slice(0, 7)}"></div>`}`;
   if (!body) return closeSheet();
   sheet.innerHTML = body; sheet.classList.add("on");
@@ -4967,6 +4970,7 @@ sheet.addEventListener("input", e => {
   if (el.dataset.s) { const dd = PDEF[el.dataset.s], val = el.type === "checkbox" ? (el.checked ? 1 : 0) : +el.value; setValue(c, el.dataset.s, val); el.closest(".prop").querySelector("output").textContent = isToggleP(dd) || choiceOpts(dd) ? fmtVal(val, dd) : (Math.round(val * 100) / 100) + dd[5]; if (el.type === "checkbox" || el.tagName === "SELECT") sliding = false; }
   if (el.id === "spd") { setSpeed(c, +Math.exp(+el.value).toFixed(2)); $("#spdv").textContent = c.speed.toFixed(2) + "x"; $("#spdl").textContent = c.dur.toFixed(1) + "s"; }
   if (el.id === "txt") c.text.content = el.value || " ";
+  if (el.dataset.sk && c.type === "shape") { const k = el.dataset.sk; c.shape[k] = el.type === "range" ? +el.value : el.value; if (c.shape.kind === "flare" && k === "w") c.shape.h = c.shape.w; }
   if (el.dataset.tk && c.type === "text") { const k = el.dataset.tk; c.text[k] = el.type === "range" ? +el.value : el.value; if (k === "font") textFontCheck(c); }
   if (el.id === "tsz") c.text.size = +el.value;
 });
@@ -5259,14 +5263,16 @@ function drawProjected(g2, c, local, W, H, depth, o) {   // o: this layer's own 
 function drawShape(g, sh) {
   const w = sh.w, h = sh.h;
   if (sh.kind === "flare") {                             // an optical-flare look: hot core, glow, streak, halo ring and ghost discs along an axis
-    const r = Math.max(w, h) / 2, col = sh.color || "#ffd9a0", k = sh.intensity ?? 1, glow = (x, y, rad, a) => { const gr = g.createRadialGradient(x, y, 0, x, y, rad); gr.addColorStop(0, `rgba(255,255,255,${a})`); gr.addColorStop(0.25, col); gr.addColorStop(1, "rgba(0,0,0,0)"); g.globalAlpha = Math.min(1, a * k); g.fillStyle = gr; g.beginPath(); g.arc(x, y, rad, 0, 7); g.fill(); };
+    const r = Math.max(w, h) / 2, col = sh.color || "#ffd9a0", K0 = sh.intensity ?? 1, reps = Math.max(1, Math.ceil(K0)), k = K0 / reps, glow = (x, y, rad, a) => { const gr = g.createRadialGradient(x, y, 0, x, y, rad); gr.addColorStop(0, `rgba(255,255,255,${a})`); gr.addColorStop(0.25, col); gr.addColorStop(1, "rgba(0,0,0,0)"); g.globalAlpha = Math.min(1, a * k); g.fillStyle = gr; g.beginPath(); g.arc(x, y, rad, 0, 7); g.fill(); };
+    for (let rp = 0; rp < reps; rp++) {
     g.save(); g.globalCompositeOperation = "lighter";
     glow(0, 0, r, 1); glow(0, 0, r * 0.25, 1);
     if (sh.streak > 0) { const sg = g.createLinearGradient(-r * 3, 0, r * 3, 0); sg.addColorStop(0, "rgba(0,0,0,0)"); sg.addColorStop(0.5, col); sg.addColorStop(1, "rgba(0,0,0,0)"); g.globalAlpha = Math.min(1, 0.7 * sh.streak * k); g.fillStyle = sg; g.fillRect(-r * 3, -r * 0.03, r * 6, r * 0.06); }
     g.globalAlpha = Math.min(1, 0.5 * k); g.lineWidth = r * 0.04; g.strokeStyle = col; g.beginPath(); g.arc(0, 0, r * 0.7, 0, 7); g.stroke();
     const ang = (sh.angle || 0) * Math.PI / 180, n = Math.round(sh.ghosts ?? 3), at = [-0.6, 0.55, -1.2, 0.95, -1.7];
     for (let i = 0; i < n && i < at.length; i++) { const d = at[i] * r * 2, gx = Math.cos(ang) * d, gy = Math.sin(ang) * d, rad = r * (0.12 + 0.08 * ((i * 7) % 3)); const gr = g.createRadialGradient(gx, gy, 0, gx, gy, rad); gr.addColorStop(0, "rgba(255,255,255,0.0)"); gr.addColorStop(0.7, col); gr.addColorStop(1, "rgba(0,0,0,0)"); g.globalAlpha = Math.min(1, 0.35 * k); g.fillStyle = gr; g.beginPath(); g.arc(gx, gy, rad, 0, 7); g.fill(); }
-    g.restore(); return;
+    g.restore(); }
+    return;
   }
   g.beginPath();
   if (sh.kind === "ellipse") g.ellipse(0, 0, w / 2, h / 2, 0, 0, Math.PI * 2);
@@ -5827,6 +5833,19 @@ Object.assign(CMD, {
     return putLayer(sceneLayer({ threeD: false, ...a }, { type: "shape", name: a.name || "Shape", shape: sh }));
   },
   addFlare: a => { const size = +a.size || 600; const c = sceneLayer({ threeD: false, ...a }, { type: "shape", name: a.name || "Flare", blend: "add", shape: { kind: "flare", w: size, h: size, color: a.color ? colorOk(a.color, "color") : "#ffd9a0", streak: a.streak === undefined ? 0.6 : +a.streak, ghosts: a.ghosts === undefined ? 3 : +a.ghosts, intensity: a.intensity === undefined ? 1 : +a.intensity, angle: +a.angle || 0 } }); return putLayer(c); },
+  setFlare: a => {
+    const [c] = pick(a); if (c.type !== "shape" || c.shape.kind !== "flare") throw new Error("That layer is not a flare");
+    const o = {}; if (a.color !== undefined) o.color = colorOk(a.color, "color");
+    for (const [k, lo, hi] of [["size", 20, 8000], ["brightness", 0, 5], ["streak", 0, 2], ["ghosts", 0, 5], ["angle", -360, 360]]) if (a[k] !== undefined) { if (!isFinite(+a[k]) || +a[k] < lo || +a[k] > hi) throw new Error(`${k} must be ${lo} to ${hi}`); o[k] = +a[k]; }
+    commit(); if (o.color) c.shape.color = o.color; if (o.size !== undefined) { c.shape.w = o.size; c.shape.h = o.size; } if (o.brightness !== undefined) c.shape.intensity = o.brightness; for (const k of ["streak", "angle"]) if (o[k] !== undefined) c.shape[k] = o[k]; if (o.ghosts !== undefined) c.shape.ghosts = Math.round(o.ghosts);
+    render(); return { color: c.shape.color, size: c.shape.w, brightness: c.shape.intensity, streak: c.shape.streak, ghosts: c.shape.ghosts, angle: c.shape.angle };
+  },
+  setShape: a => {
+    const [c] = pick(a); if (c.type !== "shape" || c.shape.kind === "flare") throw new Error("That layer is not a plain shape (use setFlare for flares)");
+    const o = {}; if (a.fill !== undefined) o.fill = a.fill === "none" ? "none" : colorOk(a.fill, "fill"); if (a.stroke !== undefined) o.stroke = colorOk(a.stroke, "stroke");
+    for (const [k, to, lo, hi] of [["width", "w", 1, 12000], ["height", "h", 1, 12000], ["strokeWidth", "strokeW", 0, 400], ["sides", "sides", 3, 60], ["innerRadius", "inner", 0.05, 1], ["roundness", "round", 0, 6000]]) if (a[k] !== undefined) { if (!isFinite(+a[k]) || +a[k] < lo || +a[k] > hi) throw new Error(`${k} must be ${lo} to ${hi}`); o[to] = +a[k]; }
+    commit(); Object.assign(c.shape, o); render(); return { ...c.shape };
+  },
   addCamera: a => { const zoom = a.zoom === undefined ? 1600 : +a.zoom; if (!(zoom >= 100 && zoom <= 20000)) throw new Error("zoom (focal length) must be 100 to 20000; smaller is wider, 1600 is the default"); return putLayer(sceneLayer({ ...a, threeD: true }, { type: "camera", name: a.name || "Camera " + (L().filter(x => x.type === "camera").length + 1), cam: { zoom } })); },
   setCamera: a => { const [c] = pick(a); if (c.type !== "camera") throw new Error("That layer is not a camera"); const zoom = +a.zoom; if (!(zoom >= 100 && zoom <= 20000)) throw new Error("zoom must be 100 to 20000"); commit(); c.cam = { ...(c.cam || {}), zoom }; render(); return c.cam; },
   setParent: a => {
@@ -5854,6 +5873,8 @@ Object.assign(CMD, {
 });
 // </scenecmds>
 const CMD_DOCS = {
+  setFlare: ["{ layer, color?, size?, brightness?, streak?, ghosts?, angle? }", "Change a flare: colour (#hex), size in px, brightness (1 is normal, up to 5 is blown out). To animate it, keyframe the layer Scale (size), Opacity (brightness) and Position."],
+  setShape: ["{ layer, fill?, stroke?, strokeWidth?, width?, height?, sides?, innerRadius?, roundness? }", "Change a shape layer (not flares)."],
   addNull: ["{ name?, x?, y?, z?, rot?, start?, duration?, threeD? }", "A null object: an invisible layer used only to move other layers (set a layer's parent to it)."],
   addSolid: ["{ color?, width?, height?, name?, x?, y?, z?, threeD?, start?, duration? }", "A flat colour layer. Make it 3D and huge to use as a floor or wall."],
   addShape: ["{ shape: rectangle|ellipse|polygon|star, width?, height?, fill?, stroke?, strokeWidth?, sides?, innerRadius?, roundness?, x?, y? … }", "A vector shape layer."],
